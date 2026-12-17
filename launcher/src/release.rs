@@ -1,0 +1,817 @@
+use crate::manifest::Manifest;
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static RUNTIME_CONFIG_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Distribution {
+    Sname,
+    Name,
+    None,
+}
+
+impl Distribution {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "sname" => Ok(Self::Sname),
+            "name" => Ok(Self::Name),
+            "none" => Ok(Self::None),
+            other => Err(format!(
+                "invalid RELEASE_DISTRIBUTION {:?}: expected \"sname\", \"name\", or \"none\"",
+                other
+            )),
+        }
+    }
+
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sname => "sname",
+            Self::Name => "name",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReleaseLayout {
+    pub release_root: PathBuf,
+    pub release_name: String,
+    pub release_vsn: String,
+    pub erts_vsn: String,
+    pub rel_vsn_dir: PathBuf,
+    pub erlexec_path: PathBuf,
+    pub release_tmp: PathBuf,
+    pub release_cookie: Option<String>,
+    pub release_mode: String,
+    pub release_distribution: Distribution,
+    pub release_node: String,
+    pub release_boot_script: String,
+    pub release_boot_script_clean: String,
+    pub release_vm_args: PathBuf,
+    pub release_vm_args_explicit: bool,
+    pub release_prog: String,
+    pub manifest: Option<Manifest>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Invocation {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub needs_epmd: bool,
+    pub epmd_path: PathBuf,
+}
+
+impl ReleaseLayout {
+    /// Discover the release root directory from CLI override, `RELEASE_ROOT`
+    /// env var, current working directory, or `/app`.
+    pub fn discover_root(cli_override: Option<&Path>) -> PathBuf {
+        if let Some(path) = cli_override {
+            return canonicalize_or_keep(path);
+        }
+
+        if let Some(env_root) = non_empty_env("RELEASE_ROOT") {
+            return canonicalize_or_keep(Path::new(&env_root));
+        }
+
+        if let Ok(cwd) = env::current_dir() {
+            if cwd.join("releases/start_erl.data").is_file() {
+                return canonicalize_or_keep(&cwd);
+            }
+            let app = PathBuf::from("/app");
+            if app.join("releases/start_erl.data").is_file() {
+                return canonicalize_or_keep(&app);
+            }
+            return cwd;
+        }
+
+        PathBuf::from("/app")
+    }
+
+    /// Best-effort optional load of `hako.json` (used by `healthcheck`, which
+    /// should still work when no Mix release exists in the working directory).
+    pub fn load_optional_manifest(cli_override: Option<&Path>) -> Result<Option<Manifest>, String> {
+        let root = Self::discover_root(cli_override);
+        let start_erl = root.join("releases/start_erl.data");
+        if !start_erl.is_file() {
+            return Ok(None);
+        }
+
+        let (_erts_vsn, start_erl_vsn) = parse_start_erl_data(&start_erl)?;
+        let release_vsn = non_empty_env("RELEASE_VSN").unwrap_or(start_erl_vsn);
+        let manifest_path = root.join("releases").join(&release_vsn).join("hako.json");
+        Manifest::load_optional(&manifest_path)
+    }
+
+    pub fn load(cli_override: Option<&Path>) -> Result<Self, String> {
+        let release_root = Self::discover_root(cli_override);
+        let start_erl_path = release_root.join("releases/start_erl.data");
+        let (erts_vsn, start_erl_vsn) = parse_start_erl_data(&start_erl_path)?;
+
+        let release_vsn = non_empty_env("RELEASE_VSN").unwrap_or(start_erl_vsn);
+        let rel_vsn_dir = release_root.join("releases").join(&release_vsn);
+        if !rel_vsn_dir.is_dir() {
+            return Err(format!(
+                "release version directory does not exist: {}",
+                rel_vsn_dir.display()
+            ));
+        }
+
+        let manifest_path = rel_vsn_dir.join("hako.json");
+        let manifest = Manifest::load_optional(&manifest_path)?;
+
+        let erts_bin_dir = release_root.join(format!("erts-{}", erts_vsn)).join("bin");
+        let erlexec_path = erts_bin_dir.join("erlexec");
+        if !erlexec_path.is_file() {
+            return Err(format!(
+                "missing ERTS launcher binary at {} (RELEASE_ROOT={})",
+                erlexec_path.display(),
+                release_root.display()
+            ));
+        }
+
+        let lookup = |key: &str| -> Option<String> {
+            if let Some(val) = non_empty_env(key) {
+                return Some(val);
+            }
+            manifest
+                .as_ref()
+                .and_then(|m| m.env.get(key))
+                .filter(|v| !v.is_empty())
+                .cloned()
+        };
+
+        let release_name = lookup("RELEASE_NAME")
+            .or_else(|| manifest.as_ref().map(|m| m.release_name.clone()))
+            .or_else(|| detect_rel_name(&rel_vsn_dir))
+            .or_else(|| {
+                release_root
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "could not determine RELEASE_NAME for {}",
+                    release_root.display()
+                )
+            })?;
+
+        let release_cookie = lookup("RELEASE_COOKIE").or_else(|| {
+            let cookie_path = release_root.join("releases/COOKIE");
+            fs::read_to_string(&cookie_path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+        let release_tmp = lookup("RELEASE_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(format!("/tmp/{}", release_name)));
+
+        let release_mode = lookup("RELEASE_MODE").unwrap_or_else(|| "embedded".to_string());
+        let release_distribution = Distribution::parse(
+            lookup("RELEASE_DISTRIBUTION")
+                .as_deref()
+                .unwrap_or("sname"),
+        )?;
+        let release_node = lookup("RELEASE_NODE").unwrap_or_else(|| release_name.clone());
+        let release_boot_script =
+            lookup("RELEASE_BOOT_SCRIPT").unwrap_or_else(|| "start".to_string());
+        let release_boot_script_clean =
+            lookup("RELEASE_BOOT_SCRIPT_CLEAN").unwrap_or_else(|| "start_clean".to_string());
+
+        let (release_vm_args, release_vm_args_explicit) = match lookup("RELEASE_VM_ARGS") {
+            Some(path) => (PathBuf::from(path), true),
+            None => (rel_vsn_dir.join("vm.args"), false),
+        };
+
+        let release_prog = lookup("RELEASE_PROG").unwrap_or_else(|| "hako".to_string());
+
+        Ok(Self {
+            release_root,
+            release_name,
+            release_vsn,
+            erts_vsn,
+            rel_vsn_dir,
+            erlexec_path,
+            release_tmp,
+            release_cookie,
+            release_mode,
+            release_distribution,
+            release_node,
+            release_boot_script,
+            release_boot_script_clean,
+            release_vm_args,
+            release_vm_args_explicit,
+            release_prog,
+            manifest,
+        })
+    }
+
+    fn erts_bin_dir(&self) -> PathBuf {
+        self.release_root.join(format!("erts-{}", self.erts_vsn)).join("bin")
+    }
+
+    pub fn build_start_invocation(&self) -> Result<Invocation, String> {
+        let sys_config = self.prepare_sys_config()?;
+        let boot_path = self.rel_vsn_dir.join(&self.release_boot_script);
+        validate_boot_file(&boot_path)?;
+
+        let mut env_map = self.base_env("start", &sys_config);
+        // Ensure RELEASE_TMP exists if writable; runtime.exs or BEAM apps may use it.
+        let _ = fs::create_dir_all(&self.release_tmp);
+
+        let mut args = vec!["-noshell".to_string()];
+
+        let extra_erl_opts = self.lookup_env("ELIXIR_ERL_OPTIONS");
+        if let Some(opts) = &extra_erl_opts {
+            args.extend(split_erl_options(opts));
+        }
+
+        args.extend([
+            "-s".to_string(),
+            "elixir".to_string(),
+            "start_cli".to_string(),
+            "-mode".to_string(),
+            self.release_mode.clone(),
+        ]);
+
+        if let Some(cookie) = &self.release_cookie {
+            args.push("-setcookie".to_string());
+            args.push(cookie.clone());
+        }
+
+        let mut needs_epmd = false;
+        match self.release_distribution {
+            Distribution::Sname => {
+                args.push("-sname".to_string());
+                args.push(self.release_node.clone());
+                needs_epmd = true;
+            }
+            Distribution::Name => {
+                args.push("-name".to_string());
+                args.push(self.release_node.clone());
+                needs_epmd = true;
+            }
+            Distribution::None => {}
+        }
+
+        let epmd_path = self.erts_bin_dir().join("epmd");
+        if needs_epmd {
+            let vm_args_content = fs::read_to_string(&self.release_vm_args).unwrap_or_default();
+            let erl_opts_str = extra_erl_opts.as_deref().unwrap_or("");
+            let epmd_configured_externally = has_epmd_flag(&vm_args_content)
+                || has_epmd_flag(erl_opts_str)
+                || !epmd_path.is_file();
+
+            if epmd_configured_externally {
+                needs_epmd = false;
+            } else {
+                // Start epmd directly without /bin/sh and instruct erlexec not to invoke system("/bin/sh -c epmd -daemon").
+                args.push("-start_epmd".to_string());
+                args.push("false".to_string());
+            }
+        }
+
+        args.push("-config".to_string());
+        args.push(sys_config);
+
+        args.push("-boot".to_string());
+        args.push(boot_path.to_string_lossy().into_owned());
+
+        args.push("-boot_var".to_string());
+        args.push("RELEASE_LIB".to_string());
+        args.push(self.release_root.join("lib").to_string_lossy().into_owned());
+
+        self.append_vm_args(&mut args)?;
+
+        args.push("-extra".to_string());
+        args.push("--no-halt".to_string());
+
+        // Populate default manifest env entries without clobbering runtime env.
+        self.apply_manifest_env_defaults(&mut env_map);
+
+        Ok(Invocation {
+            program: self.erlexec_path.clone(),
+            args,
+            env: env_map,
+            needs_epmd,
+            epmd_path,
+        })
+    }
+
+    pub fn build_eval_invocation(
+        &self,
+        expr: &str,
+        extra_args: &[String],
+    ) -> Result<Invocation, String> {
+        if expr.trim().is_empty() {
+            return Err("eval expression must be non-empty".to_string());
+        }
+
+        let sys_config = self.prepare_sys_config()?;
+        let boot_path = self.rel_vsn_dir.join(&self.release_boot_script_clean);
+        validate_boot_file(&boot_path)?;
+
+        let mut env_map = self.base_env("eval", &sys_config);
+        let _ = fs::create_dir_all(&self.release_tmp);
+
+        let mut args = vec!["-noshell".to_string()];
+
+        if let Some(opts) = self.lookup_env("ELIXIR_ERL_OPTIONS") {
+            args.extend(split_erl_options(&opts));
+        }
+
+        args.extend([
+            "-s".to_string(),
+            "elixir".to_string(),
+            "start_cli".to_string(),
+        ]);
+
+        if let Some(cookie) = &self.release_cookie {
+            args.push("-setcookie".to_string());
+            args.push(cookie.clone());
+        }
+
+        args.push("-config".to_string());
+        args.push(sys_config);
+
+        args.push("-boot".to_string());
+        args.push(boot_path.to_string_lossy().into_owned());
+
+        args.push("-boot_var".to_string());
+        args.push("RELEASE_LIB".to_string());
+        args.push(self.release_root.join("lib").to_string_lossy().into_owned());
+
+        self.append_vm_args(&mut args)?;
+
+        args.push("-extra".to_string());
+        args.push("--eval".to_string());
+        args.push(expr.to_string());
+        args.push("--".to_string());
+        args.extend(extra_args.iter().cloned());
+
+        self.apply_manifest_env_defaults(&mut env_map);
+
+        Ok(Invocation {
+            program: self.erlexec_path.clone(),
+            args,
+            env: env_map,
+            needs_epmd: false,
+            epmd_path: self.erts_bin_dir().join("epmd"),
+        })
+    }
+
+    fn append_vm_args(&self, args: &mut Vec<String>) -> Result<(), String> {
+        if self.release_vm_args.is_file() {
+            args.push("-args_file".to_string());
+            args.push(self.release_vm_args.to_string_lossy().into_owned());
+            Ok(())
+        } else if self.release_vm_args_explicit {
+            Err(format!(
+                "RELEASE_VM_ARGS file does not exist: {}",
+                self.release_vm_args.display()
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn prepare_sys_config(&self) -> Result<String, String> {
+        let default_base = self
+            .lookup_env("RELEASE_SYS_CONFIG")
+            .map(|s| s.strip_suffix(".config").unwrap_or(&s).to_string())
+            .unwrap_or_else(|| self.rel_vsn_dir.join("sys").to_string_lossy().into_owned());
+
+        let source_file = format!("{}.config", default_base);
+        let content = fs::read_to_string(&source_file)
+            .map_err(|err| format!("failed to read release sys.config {}: {}", source_file, err))?;
+
+        if content.contains("RUNTIME_CONFIG=true") {
+            fs::create_dir_all(&self.release_tmp).map_err(|err| {
+                format!(
+                    "cannot create RELEASE_TMP directory {}: {}",
+                    self.release_tmp.display(),
+                    err
+                )
+            })?;
+
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let seq = RUNTIME_CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
+            let runtime_base = self.release_tmp.join(format!(
+                "{}-{}-{}-{}-{}.runtime",
+                self.release_name,
+                self.release_vsn,
+                ts,
+                std::process::id(),
+                seq
+            ));
+            let runtime_file = format!("{}.config", runtime_base.display());
+
+            fs::write(&runtime_file, content.as_bytes()).map_err(|err| {
+                format!(
+                    "cannot start release because it could not write {}: {}",
+                    runtime_file, err
+                )
+            })?;
+
+            Ok(runtime_base.to_string_lossy().into_owned())
+        } else {
+            Ok(default_base)
+        }
+    }
+
+    fn base_env(&self, command: &str, sys_config: &str) -> BTreeMap<String, String> {
+        let mut env_map = BTreeMap::new();
+        env_map.insert(
+            "ROOTDIR".to_string(),
+            self.release_root.to_string_lossy().into_owned(),
+        );
+        env_map.insert(
+            "BINDIR".to_string(),
+            self.erts_bin_dir().to_string_lossy().into_owned(),
+        );
+        env_map.insert("EMU".to_string(), "beam".to_string());
+        env_map.insert("PROGNAME".to_string(), "erl".to_string());
+        env_map.insert(
+            "RELEASE_ROOT".to_string(),
+            self.release_root.to_string_lossy().into_owned(),
+        );
+        env_map.insert("RELEASE_NAME".to_string(), self.release_name.clone());
+        env_map.insert("RELEASE_VSN".to_string(), self.release_vsn.clone());
+        env_map.insert("RELEASE_COMMAND".to_string(), command.to_string());
+        env_map.insert("RELEASE_PROG".to_string(), self.release_prog.clone());
+        env_map.insert(
+            "RELEASE_TMP".to_string(),
+            self.release_tmp.to_string_lossy().into_owned(),
+        );
+        env_map.insert("RELEASE_MODE".to_string(), self.release_mode.clone());
+        env_map.insert(
+            "RELEASE_DISTRIBUTION".to_string(),
+            self.release_distribution.as_str().to_string(),
+        );
+        env_map.insert("RELEASE_NODE".to_string(), self.release_node.clone());
+        env_map.insert(
+            "RELEASE_BOOT_SCRIPT".to_string(),
+            self.release_boot_script.clone(),
+        );
+        env_map.insert(
+            "RELEASE_BOOT_SCRIPT_CLEAN".to_string(),
+            self.release_boot_script_clean.clone(),
+        );
+        env_map.insert(
+            "RELEASE_VM_ARGS".to_string(),
+            self.release_vm_args.to_string_lossy().into_owned(),
+        );
+        env_map.insert("RELEASE_SYS_CONFIG".to_string(), sys_config.to_string());
+        if let Some(cookie) = &self.release_cookie {
+            env_map.insert("RELEASE_COOKIE".to_string(), cookie.clone());
+        }
+        env_map
+    }
+
+    fn apply_manifest_env_defaults(&self, env_map: &mut BTreeMap<String, String>) {
+        if let Some(manifest) = &self.manifest {
+            for (k, v) in &manifest.env {
+                if env::var_os(k).is_none() && !env_map.contains_key(k) {
+                    env_map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+
+    fn lookup_env(&self, key: &str) -> Option<String> {
+        if let Some(val) = non_empty_env(key) {
+            return Some(val);
+        }
+        self.manifest
+            .as_ref()
+            .and_then(|m| m.env.get(key))
+            .filter(|v| !v.is_empty())
+            .cloned()
+    }
+}
+
+impl Invocation {
+    /// Starts `epmd -daemon` directly (without `/bin/sh`) when distribution is
+    /// enabled and `epmd` is not already listening.
+    pub fn ensure_epmd(&self) -> Result<(), String> {
+        if !self.needs_epmd {
+            return Ok(());
+        }
+
+        let port = env::var("ERL_EPMD_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(4369);
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+            return Ok(());
+        }
+
+        let status = Command::new(&self.epmd_path)
+            .arg("-daemon")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|err| {
+                format!(
+                    "failed to start epmd daemon at {}: {}",
+                    self.epmd_path.display(),
+                    err
+                )
+            })?;
+
+        if !status.success() {
+            // Another process may have started epmd concurrently.
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+                return Ok(());
+            }
+            return Err(format!(
+                "epmd -daemon ({}) exited with status {}",
+                self.epmd_path.display(),
+                status
+            ));
+        }
+
+        // Wait briefly for epmd to bind its listening socket.
+        for _ in 0..20 {
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(25)).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        Ok(())
+    }
+
+    pub fn to_command(&self) -> Command {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.args);
+        for (k, v) in &self.env {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+}
+
+pub fn parse_start_erl_data(path: &Path) -> Result<(String, String), String> {
+    let raw = fs::read_to_string(path).map_err(|err| {
+        format!(
+            "failed to read {}: {} (is RELEASE_ROOT pointing to an Elixir Mix release?)",
+            path.display(),
+            err
+        )
+    })?;
+
+    let mut parts = raw.split_whitespace();
+    let erts_vsn = parts
+        .next()
+        .ok_or_else(|| format!("malformed {}: missing ERTS version", path.display()))?;
+    let release_vsn = parts
+        .next()
+        .ok_or_else(|| format!("malformed {}: missing release version", path.display()))?;
+
+    Ok((erts_vsn.to_string(), release_vsn.to_string()))
+}
+
+fn validate_boot_file(boot_base: &Path) -> Result<(), String> {
+    let boot_file = PathBuf::from(format!("{}.boot", boot_base.display()));
+    if !boot_file.is_file() {
+        return Err(format!(
+            "missing release boot script: {}",
+            boot_file.display()
+        ));
+    }
+    Ok(())
+}
+
+fn detect_rel_name(rel_vsn_dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(rel_vsn_dir).ok()?;
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("rel") {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(ToOwned::to_owned)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if names.len() == 1 {
+        names.pop()
+    } else {
+        None
+    }
+}
+
+fn has_epmd_flag(text: &str) -> bool {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        for tok in trimmed.split_whitespace() {
+            if tok == "-start_epmd" || tok == "-no_epmd" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn split_erl_options(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in raw.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => escaped = true,
+                _ => cur.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '\\' => escaped = true,
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn non_empty_env(key: &str) -> Option<String> {
+    env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+fn canonicalize_or_keep(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    fn unique_tmp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "hako_release_test_{}_{}_{}",
+            prefix,
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_fake_release(root: &Path, runtime_config: bool, hako_json: Option<&str>) {
+        let vsn_dir = root.join("releases/0.1.0");
+        let erts_bin = root.join("erts-15.2/bin");
+        fs::create_dir_all(&vsn_dir).unwrap();
+        fs::create_dir_all(&erts_bin).unwrap();
+        fs::create_dir_all(root.join("lib")).unwrap();
+
+        fs::write(root.join("releases/start_erl.data"), "15.2 0.1.0\n").unwrap();
+        fs::write(root.join("releases/COOKIE"), "testcookie\n").unwrap();
+        fs::write(vsn_dir.join("start.boot"), b"").unwrap();
+        fs::write(vsn_dir.join("start_clean.boot"), b"").unwrap();
+        fs::write(vsn_dir.join("vm.args"), "## empty\n").unwrap();
+        fs::write(
+            vsn_dir.join("sys.config"),
+            format!(
+                "%% coding: utf-8\n%% RUNTIME_CONFIG={}\n[].\n",
+                runtime_config
+            ),
+        )
+        .unwrap();
+        fs::write(erts_bin.join("erlexec"), b"").unwrap();
+
+        if let Some(json) = hako_json {
+            fs::write(vsn_dir.join("hako.json"), json).unwrap();
+        }
+    }
+
+    #[test]
+    fn loads_valid_release_and_handles_runtime_config_true() {
+        let dir = unique_tmp_dir("runtime_true");
+        let manifest = r#"{
+            "schema_version": 1,
+            "release_name": "demo",
+            "release_vsn": "0.1.0",
+            "erts_vsn": "15.2",
+            "pre_start": ["Demo.Release.migrate()"],
+            "healthcheck": { "host": "127.0.0.1", "port": 4000, "path": "/health", "timeout_ms": 2000 },
+            "env": { "CUSTOM_FROM_MANIFEST": "yes" }
+        }"#;
+        make_fake_release(&dir, true, Some(manifest));
+
+        let layout = ReleaseLayout::load(Some(&dir)).expect("layout should load");
+        assert_eq!(layout.release_name, "demo");
+        assert_eq!(layout.release_vsn, "0.1.0");
+        assert_eq!(layout.erts_vsn, "15.2");
+        assert_eq!(layout.release_cookie.as_deref(), Some("testcookie"));
+
+        let inv = layout
+            .build_start_invocation()
+            .expect("start invocation should build");
+        let sys_cfg = inv.env.get("RELEASE_SYS_CONFIG").unwrap();
+        assert!(
+            sys_cfg.contains(".runtime"),
+            "expected copied runtime sys.config path, got: {}",
+            sys_cfg
+        );
+        assert!(PathBuf::from(format!("{}.config", sys_cfg)).is_file());
+        assert_eq!(
+            inv.env.get("CUSTOM_FROM_MANIFEST").map(String::as_str),
+            Some("yes")
+        );
+        assert!(inv.args.contains(&"-boot".to_string()));
+        assert!(inv.args.contains(&"--no-halt".to_string()));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(format!("{}.config", sys_cfg));
+    }
+
+    #[test]
+    fn rejects_missing_start_erl_data() {
+        let dir = unique_tmp_dir("missing_start_erl");
+        let err = ReleaseLayout::load(Some(&dir)).unwrap_err();
+        assert!(err.contains("start_erl.data"), "unexpected err: {}", err);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_missing_erlexec() {
+        let dir = unique_tmp_dir("missing_erlexec");
+        make_fake_release(&dir, false, None);
+        fs::remove_file(dir.join("erts-15.2/bin/erlexec")).unwrap();
+
+        let err = ReleaseLayout::load(Some(&dir)).unwrap_err();
+        assert!(err.contains("erlexec"), "unexpected err: {}", err);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_malformed_hako_json() {
+        let dir = unique_tmp_dir("malformed_manifest");
+        make_fake_release(&dir, false, Some("{bad json"));
+
+        let err = ReleaseLayout::load(Some(&dir)).unwrap_err();
+        assert!(err.contains("invalid manifest"), "unexpected err: {}", err);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn splits_elixir_erl_options_with_quotes() {
+        let parts = split_erl_options("+sbt db -env FOO \"bar baz\" 'qux quux'");
+        assert_eq!(parts, vec!["+sbt", "db", "-env", "FOO", "bar baz", "qux quux"]);
+    }
+}

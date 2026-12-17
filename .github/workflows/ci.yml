@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [develop, main, "release/**"]
+  pull_request:
+    branches: [develop, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.system }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            system: x86_64-linux
+          - os: ubuntu-24.04-arm
+            system: aarch64-linux
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+
+      - name: Configure Nix binary cache (optional)
+        if: vars.CACHIX_CACHE != ''
+        env:
+          CACHIX_CACHE: ${{ vars.CACHIX_CACHE }}
+        run: nix run nixpkgs#cachix -- use "${CACHIX_CACHE}"
+
+      - name: Verify Elixir package, tests, formatting, docs, and Hex build
+        run: |
+          nix develop --command sh -c '
+            set -euo pipefail
+            mix local.hex --force
+            mix local.rebar --force
+            mix deps.get
+            mix format --check-formatted
+            mix test
+            mix hex.build
+            mix docs --warnings-as-errors
+          '
+
+      - name: Verify Rust PID 1 launcher unit and Mix release integration tests
+        run: |
+          nix develop --command sh -c '
+            set -euo pipefail
+            HAKO_REQUIRE_MIX_TESTS=1 cargo test --manifest-path launcher/Cargo.toml
+          '
+
+      - name: Build launcher via Nix and verify glibc-only dynamic linkage
+        run: |
+          set -euo pipefail
+          nix build .#launcher -o result-launcher
+          ldd_out="$(ldd result-launcher/bin/hako)"
+          echo "${ldd_out}"
+          echo "${ldd_out}" | grep -q 'libc\.so\.6'
+          ! echo "${ldd_out}" | grep -qi 'musl'
+
+      - name: Run nix flake check
+        run: nix flake check -L
+
+      - name: Run live OCI container integration tests
+        run: |
+          set -euo pipefail
+          nix run .#fixture-image.copyToDockerDaemon
+          ./test/container_integration.sh hako-fixture:test
+
+      - name: Verify release scripts syntax and version parsing
+        run: |
+          set -euo pipefail
+          bash -n .github/scripts/*.sh
+          version="$(sed -nE 's/^  @version "([^"]+)"$/\1/p' mix.exs)"
+          test -n "${version}"
+          echo "Detected mix.exs @version=${version}"
+
+      - name: Push launcher to Nix binary cache (optional)
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
+        env:
+          CACHIX_CACHE: ${{ vars.CACHIX_CACHE }}
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${CACHIX_CACHE}" && -n "${CACHIX_AUTH_TOKEN}" ]]; then
+            nix run nixpkgs#cachix -- push "${CACHIX_CACHE}" ./result-launcher
+          else
+            echo "Cachix cache variables/secrets not configured; skipping binary cache push."
+          fi
