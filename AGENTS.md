@@ -1,4 +1,4 @@
-# Working in beam-oci
+# Working in hako
 
 ## Branches
 
@@ -16,4 +16,4 @@
 ## Implementation boundaries
 
 - Keep runtime OCI images `glibc`-based, non-root, and shell-less (no `/bin/sh`, `apk`, `apt`, `curl`, or `musl`).
-- Keep `beam-oci` generic to any Elixir Mix release; application-specific libraries, migrations, and environment defaults belong in consuming repositories.
+- Keep `hako` generic to any Elixir Mix release; application-specific libraries, migrations, and environment defaults belong in consuming repositories.

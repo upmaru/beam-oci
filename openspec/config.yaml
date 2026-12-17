@@ -1,15 +1,16 @@
 schema: spec-driven
 context: |
-  beam-oci provides a reusable Nix flake (nix2container) and Rust PID 1 launcher
-  for building shell-less, glibc-based OCI images for Elixir/BEAM Mix releases
-  on x86_64-linux and aarch64-linux.
+  hako provides a thin Hex Mix release step (:hako), a Rust PID 1 launcher
+  (/bin/hako), and a reusable Nix flake (nix2container) for building shell-less,
+  glibc-based OCI images for Elixir/BEAM Mix releases on x86_64-linux and
+  aarch64-linux.
   Keep runtime containers free of /bin/sh, package managers, curl, and musl.
-  Keep beam-oci generic to any Elixir Mix release; consuming applications supply
-  their release artifact, extra Nix runtime libraries, and pre-start MFAs.
+  Keep hako generic to any Elixir Mix release; consuming applications supply
+  their Mix release config, extra Nix runtime libraries, and pre-start tasks.
 rules:
   proposal:
     - Distinguish current repository state from proposed work and state non-goals.
   design:
-    - Keep glibc dynamic linkage via Nix RPATH, direct erlexec boot semantics, and multi-arch shipping explicit.
+    - Keep glibc dynamic linkage via Nix RPATH, direct erlexec boot semantics, hako.json manifest contract, and multi-arch shipping explicit.
   tasks:
     - Use numbered `- [ ] X.Y` checkboxes with explicit verification for every task.
