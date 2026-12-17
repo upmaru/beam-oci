@@ -1,5 +1,7 @@
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -30,10 +32,7 @@ pub fn run(params: &HealthcheckParams) -> Result<u16, String> {
     let deadline = Instant::now() + Duration::from_millis(params.timeout_ms);
     let addr_str = format!("{}:{}", params.host, params.port);
 
-    let addrs: Vec<_> = addr_str
-        .to_socket_addrs()
-        .map_err(|err| format!("failed to resolve {}: {}", addr_str, err))?
-        .collect();
+    let addrs = resolve_addrs_bounded(&params.host, params.port, deadline, params.timeout_ms)?;
 
     if addrs.is_empty() {
         return Err(format!("no socket addresses resolved for {}", addr_str));
@@ -121,6 +120,52 @@ pub fn run(params: &HealthcheckParams) -> Result<u16, String> {
             "unhealthy HTTP status {} from http://{}{}",
             status_code, host_header, params.path
         ))
+    }
+}
+
+fn resolve_addrs_bounded(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    timeout_ms: u64,
+) -> Result<Vec<SocketAddr>, String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let addr_str = format!("{}:{}", host, port);
+    let remaining = remaining_or_timeout(deadline, timeout_ms)?;
+    resolve_with_timeout(remaining, timeout_ms, addr_str.clone(), move || {
+        addr_str
+            .to_socket_addrs()
+            .map(|iter| iter.collect())
+            .map_err(|err| format!("failed to resolve {}: {}", addr_str, err))
+    })
+}
+
+fn resolve_with_timeout<F>(
+    remaining: Duration,
+    timeout_ms: u64,
+    target: String,
+    resolver: F,
+) -> Result<Vec<SocketAddr>, String>
+where
+    F: FnOnce() -> Result<Vec<SocketAddr>, String> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(resolver());
+    });
+
+    match rx.recv_timeout(remaining) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "healthcheck timed out after {}ms resolving {}",
+            timeout_ms, target
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(format!("DNS resolver thread exited unexpectedly for {}", target))
+        }
     }
 }
 
@@ -251,5 +296,22 @@ mod tests {
         })
         .unwrap_err();
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn fails_within_timeout_on_stalled_dns_resolution() {
+        let start = Instant::now();
+        let err = resolve_with_timeout(
+            Duration::from_millis(80),
+            80,
+            "stalled.invalid:4000".to_string(),
+            || {
+                thread::sleep(Duration::from_millis(500));
+                Ok(vec![])
+            },
+        )
+        .unwrap_err();
+        assert!(start.elapsed() < Duration::from_millis(350));
+        assert!(err.contains("timed out"), "unexpected dns timeout err: {}", err);
     }
 }

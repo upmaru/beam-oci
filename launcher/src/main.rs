@@ -147,20 +147,31 @@ fn cmd_start(mut release_root: Option<PathBuf>, args: &[String]) -> Result<i32, 
     for (task_idx, expr) in pre_start_tasks.iter().enumerate() {
         let inv = layout.build_eval_invocation(expr, &[])?;
         let mut cmd = inv.to_command();
-        let code = supervisor::run_supervised(&mut cmd)?;
-        if code != 0 {
+        let outcome = supervisor::run_supervised(&mut cmd)?;
+        if let Some(sig) = outcome.shutdown_signal {
+            eprintln!(
+                "hako: received shutdown signal {} during pre_start[{}]; aborting start",
+                sig, task_idx
+            );
+            return Ok(if outcome.exit_code != 0 {
+                outcome.exit_code
+            } else {
+                128 + sig
+            });
+        }
+        if outcome.exit_code != 0 {
             eprintln!(
                 "hako: pre_start[{}] ({:?}) failed with exit code {}; aborting start",
-                task_idx, expr, code
+                task_idx, expr, outcome.exit_code
             );
-            return Ok(code);
+            return Ok(outcome.exit_code);
         }
     }
 
     let inv = layout.build_start_invocation()?;
     inv.ensure_epmd()?;
     let mut cmd = inv.to_command();
-    supervisor::run_supervised(&mut cmd)
+    Ok(supervisor::run_supervised(&mut cmd)?.exit_code)
 }
 
 fn cmd_eval(mut release_root: Option<PathBuf>, args: &[String]) -> Result<i32, String> {
@@ -204,7 +215,7 @@ fn cmd_eval(mut release_root: Option<PathBuf>, args: &[String]) -> Result<i32, S
     let layout = ReleaseLayout::load(release_root.as_deref())?;
     let inv = layout.build_eval_invocation(&expr, &extra_args)?;
     let mut cmd = inv.to_command();
-    supervisor::run_supervised(&mut cmd)
+    Ok(supervisor::run_supervised(&mut cmd)?.exit_code)
 }
 
 fn cmd_healthcheck(mut release_root: Option<PathBuf>, args: &[String]) -> Result<i32, String> {

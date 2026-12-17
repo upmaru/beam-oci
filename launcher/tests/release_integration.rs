@@ -420,6 +420,47 @@ end
         "cli-override"
     );
 
+    // 2c. SIGTERM during a long pre_start aborts startup and does NOT boot the main server
+    let sigterm_port = free_port();
+    let mut sigterm_child = Command::new(hako_bin())
+        .args([
+            "start",
+            "--release-root",
+            rel_root.to_str().unwrap(),
+            "--pre-start",
+            "Process.sleep(10_000)",
+        ])
+        .env("PORT", sigterm_port.to_string())
+        .env("RELEASE_DISTRIBUTION", "none")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Give pre_start BEAM time to start before sending SIGTERM.
+    thread::sleep(Duration::from_millis(600));
+    let sigterm_pid = sigterm_child.id() as libc::pid_t;
+    unsafe {
+        libc::kill(sigterm_pid, libc::SIGTERM);
+    }
+
+    let sigterm_deadline = Instant::now() + Duration::from_secs(10);
+    let sigterm_status = loop {
+        if let Some(status) = sigterm_child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= sigterm_deadline {
+            let _ = sigterm_child.kill();
+            panic!("hako did not abort pre_start on SIGTERM within 10s");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        !sigterm_status.success(),
+        "SIGTERM during pre_start must abort startup with non-zero exit code, got {:?}",
+        sigterm_status
+    );
+
     // 3. Succeeding pre_start + main release start + healthcheck + SIGTERM graceful exit
     let port = free_port();
     let pre_start_file = tmp.join("pre_start_ran.txt");

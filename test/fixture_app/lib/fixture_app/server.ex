@@ -74,7 +74,7 @@ defmodule FixtureApp.Server do
     checks = FixtureApp.Release.runtime_checks()
 
     """
-    {"status":"ok","greeting":#{json_str(greeting)},"pre_start_marker":#{json_str(marker)},"crypto_ok":#{checks.crypto_ok},"cacerts_count":#{checks.cacerts_count},"libsodium_present":#{checks.libsodium_present},"tzdata_present":#{checks.tzdata_present},"nsswitch_present":#{checks.nsswitch_present},"localhost_resolves":#{checks.localhost_resolves}}
+    {"status":"ok","greeting":#{json_str(greeting)},"pre_start_marker":#{json_str(marker)},"crypto_ok":#{checks.crypto_ok},"tls_ok":#{checks.tls_ok},"cacerts_count":#{checks.cacerts_count},"libsodium_present":#{checks.libsodium_present},"tzdata_present":#{checks.tzdata_present},"nsswitch_present":#{checks.nsswitch_present},"localhost_resolves":#{checks.localhost_resolves}}
     """
     |> String.trim()
   end

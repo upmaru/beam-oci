@@ -237,7 +237,7 @@
           '';
 
           fixture-image-audit = pkgs.runCommand "hako-fixture-image-audit" {
-            nativeBuildInputs = [ pkgs.jq pkgs.findutils ];
+            nativeBuildInputs = [ pkgs.jq pkgs.findutils pkgs.glibc.bin ];
           } ''
             img="${fixtureImage}"
             ci_img="${fixtureImageCi}"
@@ -285,6 +285,14 @@
 
             # 4. Verify copyTo daemonless push script exists
             test -x "${fixtureImage.copyTo}/bin/copy-to"
+
+            # 5. Verify libsodium and glibc NSS DNS libs exist and dynamically resolve cleanly
+            test -f "${pkgs.lib.getLib pkgs.glibc}/lib/libnss_dns.so.2"
+            test -f "${pkgs.lib.getLib pkgs.glibc}/lib/libresolv.so.2"
+            libsodium_so="$(find "${pkgs.lib.getLib pkgs.libsodium}/lib" -maxdepth 1 -name 'libsodium.so*' -type f | head -n1)"
+            test -n "$libsodium_so"
+            ldd "$libsodium_so" | grep -q 'libc\.so\.6'
+            ! ldd "$libsodium_so" | grep -q 'not found'
 
             touch "$out"
           '';

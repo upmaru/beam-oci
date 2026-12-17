@@ -27,6 +27,7 @@ eval_out="$(docker run --rm --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 -
 echo "${eval_out}"
 grep -q '^greeting=from-eval$' <<< "${eval_out}"
 grep -q '^crypto_ok=true$' <<< "${eval_out}"
+grep -q '^tls_ok=true$' <<< "${eval_out}"
 grep -q '^libsodium_present=true$' <<< "${eval_out}"
 grep -q '^tzdata_present=true$' <<< "${eval_out}"
 grep -q '^nsswitch_present=true$' <<< "${eval_out}"
@@ -81,6 +82,7 @@ jq -e '
   and .greeting == "ro-container-ok"
   and .pre_start_marker == "pre_start_ok:ro-container-ok"
   and .crypto_ok == true
+  and .tls_ok == true
   and .cacerts_count >= 50
   and .libsodium_present == true
   and .tzdata_present == true

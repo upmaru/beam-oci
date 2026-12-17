@@ -19,7 +19,11 @@ defmodule FixtureApp.Release do
   end
 
   def runtime_checks do
-    crypto_ok = byte_size(:crypto.strong_rand_bytes(32)) == 32
+    crypto_ok =
+      byte_size(:crypto.strong_rand_bytes(32)) == 32 and
+        match?([{_, _, _} | _], :crypto.info_lib())
+
+    tls_ok = :"tlsv1.3" in Keyword.get(:ssl.versions(), :supported, [])
 
     ssl_cert_file = System.get_env("SSL_CERT_FILE")
 
@@ -39,7 +43,10 @@ defmodule FixtureApp.Release do
 
     libsodium_present =
       Enum.any?(ld_paths, fn dir ->
-        Path.wildcard(Path.join(dir, "libsodium.so*")) != []
+        dir
+        |> Path.join("libsodium.so*")
+        |> Path.wildcard()
+        |> Enum.any?(&valid_elf_file?/1)
       end)
 
     tzdir = System.get_env("TZDIR", "")
@@ -48,13 +55,12 @@ defmodule FixtureApp.Release do
     nsswitch_present = File.regular?("/etc/nsswitch.conf")
 
     localhost_resolves =
-      case :inet.gethostbyname(~c"localhost") do
-        {:ok, _} -> true
-        _ -> false
-      end
+      match?({:ok, _}, :inet.gethostbyname(~c"localhost")) and
+        match?({:ok, host} when is_list(host), :inet.gethostname())
 
     %{
       crypto_ok: crypto_ok,
+      tls_ok: tls_ok,
       cacerts_count: cacerts_count,
       libsodium_present: libsodium_present,
       tzdata_present: tzdata_present,
@@ -63,11 +69,19 @@ defmodule FixtureApp.Release do
     }
   end
 
+  defp valid_elf_file?(path) do
+    case File.open(path, [:read, :binary], fn io -> IO.binread(io, 4) end) do
+      {:ok, <<0x7F, "ELF">>} -> true
+      _ -> false
+    end
+  end
+
   def print_checks do
     checks = runtime_checks()
     greeting = Application.fetch_env!(:fixture_app, :greeting)
     IO.puts("greeting=#{greeting}")
     IO.puts("crypto_ok=#{checks.crypto_ok}")
+    IO.puts("tls_ok=#{checks.tls_ok}")
     IO.puts("cacerts_count=#{checks.cacerts_count}")
     IO.puts("libsodium_present=#{checks.libsodium_present}")
     IO.puts("tzdata_present=#{checks.tzdata_present}")

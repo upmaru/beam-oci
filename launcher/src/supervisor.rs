@@ -117,10 +117,17 @@ fn set_nonblock_and_cloexec(fd: libc::c_int) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunOutcome {
+    pub exit_code: i32,
+    pub shutdown_signal: Option<i32>,
+}
+
 /// Spawns `command`, supervises it with PID 1 zombie reaping (`SIGCHLD`) and
 /// `SIGTERM`/`SIGINT` forwarding, waits for the managed child to terminate,
-/// and returns its exit code (or `128 + signal` if terminated by signal).
-pub fn run_supervised(command: &mut Command) -> Result<i32, String> {
+/// and returns its exit code along with any shutdown signal (`SIGTERM`/`SIGINT`)
+/// received during execution.
+pub fn run_supervised(command: &mut Command) -> Result<RunOutcome, String> {
     let guard = SignalGuard::install()?;
 
     let child = command
@@ -128,15 +135,16 @@ pub fn run_supervised(command: &mut Command) -> Result<i32, String> {
         .map_err(|err| format!("failed to spawn {:?}: {}", command.get_program(), err))?;
     let managed_pid = child.id() as libc::pid_t;
 
-    let exit_code = wait_loop(guard.read_fd, managed_pid)?;
+    let outcome = wait_loop(guard.read_fd, managed_pid)?;
     // `managed_pid` has already been reaped via waitpid(-1, ...); dropping `child`
     // does not call waitpid in std::process::Child.
     drop(child);
-    Ok(exit_code)
+    Ok(outcome)
 }
 
-fn wait_loop(read_fd: libc::c_int, managed_pid: libc::pid_t) -> Result<i32, String> {
+fn wait_loop(read_fd: libc::c_int, managed_pid: libc::pid_t) -> Result<RunOutcome, String> {
     let mut managed_exit: Option<i32> = None;
+    let mut shutdown_signal: Option<i32> = None;
 
     loop {
         // 1. Drain pending signals from the self-pipe and forward SIGTERM/SIGINT.
@@ -153,6 +161,9 @@ fn wait_loop(read_fd: libc::c_int, managed_pid: libc::pid_t) -> Result<i32, Stri
                 for &sig_byte in &buf[..(n as usize)] {
                     let sig = sig_byte as libc::c_int;
                     if sig == libc::SIGTERM || sig == libc::SIGINT {
+                        if shutdown_signal.is_none() {
+                            shutdown_signal = Some(sig);
+                        }
                         unsafe {
                             let _ = libc::kill(managed_pid, sig);
                         }
@@ -197,8 +208,11 @@ fn wait_loop(read_fd: libc::c_int, managed_pid: libc::pid_t) -> Result<i32, Stri
             }
         }
 
-        if let Some(code) = managed_exit {
-            return Ok(code);
+        if let Some(exit_code) = managed_exit {
+            return Ok(RunOutcome {
+                exit_code,
+                shutdown_signal,
+            });
         }
 
         // 3. Sleep until another signal arrives.
@@ -242,8 +256,9 @@ mod tests {
         let _lock = SUPERVISOR_TEST_LOCK.lock().unwrap();
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "exit 42"]);
-        let code = run_supervised(&mut cmd).expect("supervised run");
-        assert_eq!(code, 42);
+        let outcome = run_supervised(&mut cmd).expect("supervised run");
+        assert_eq!(outcome.exit_code, 42);
+        assert_eq!(outcome.shutdown_signal, None);
     }
 
     #[test]
@@ -266,10 +281,14 @@ mod tests {
         ]);
 
         let start = Instant::now();
-        let code = run_supervised(&mut cmd).expect("supervised sigterm run");
+        let outcome = run_supervised(&mut cmd).expect("supervised sigterm run");
         sender.join().unwrap();
 
-        assert_eq!(code, 17, "child should trap forwarded SIGTERM and exit 17");
+        assert_eq!(
+            outcome.exit_code, 17,
+            "child should trap forwarded SIGTERM and exit 17"
+        );
+        assert_eq!(outcome.shutdown_signal, Some(libc::SIGTERM));
         assert!(start.elapsed() < Duration::from_secs(3));
     }
 
@@ -287,8 +306,8 @@ mod tests {
         let mut managed = Command::new("/bin/sh");
         managed.args(["-c", "sleep 0.25; exit 0"]);
 
-        let code = run_supervised(&mut managed).expect("supervised run");
-        assert_eq!(code, 0);
+        let outcome = run_supervised(&mut managed).expect("supervised run");
+        assert_eq!(outcome.exit_code, 0);
 
         // Confirm sibling_pid was already reaped (waitpid returns -1 / ECHILD).
         let mut status: libc::c_int = 0;
@@ -318,8 +337,8 @@ mod tests {
             "sh -c 'sleep 0.05 &' ; sleep 0.30 ; exit 0",
         ]);
 
-        let code = run_supervised(&mut managed).expect("supervised subreaper run");
-        assert_eq!(code, 0);
+        let outcome = run_supervised(&mut managed).expect("supervised subreaper run");
+        assert_eq!(outcome.exit_code, 0);
 
         // No unreaped children should remain.
         let mut status: libc::c_int = 0;

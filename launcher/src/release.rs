@@ -351,7 +351,7 @@ impl ReleaseLayout {
         args.push("RELEASE_LIB".to_string());
         args.push(self.release_root.join("lib").to_string_lossy().into_owned());
 
-        self.append_vm_args(&mut args)?;
+        self.append_eval_vm_args(&mut args)?;
 
         args.push("-extra".to_string());
         args.push("--eval".to_string());
@@ -368,6 +368,70 @@ impl ReleaseLayout {
             needs_epmd: false,
             epmd_path: self.erts_bin_dir().join("epmd"),
         })
+    }
+
+    fn append_eval_vm_args(&self, args: &mut Vec<String>) -> Result<(), String> {
+        if let Some(eval_vm_args) = self.lookup_env("RELEASE_EVAL_VM_ARGS") {
+            let path = PathBuf::from(&eval_vm_args);
+            if !path.is_file() {
+                return Err(format!(
+                    "RELEASE_EVAL_VM_ARGS file does not exist: {}",
+                    path.display()
+                ));
+            }
+            args.push("-args_file".to_string());
+            args.push(eval_vm_args);
+            return Ok(());
+        }
+
+        if !self.release_vm_args.is_file() {
+            return if self.release_vm_args_explicit {
+                Err(format!(
+                    "RELEASE_VM_ARGS file does not exist: {}",
+                    self.release_vm_args.display()
+                ))
+            } else {
+                Ok(())
+            };
+        }
+
+        let raw = fs::read_to_string(&self.release_vm_args).map_err(|err| {
+            format!(
+                "failed to read vm.args {}: {}",
+                self.release_vm_args.display(),
+                err
+            )
+        })?;
+
+        if let Some(sanitized) = strip_vm_args_distribution(&raw) {
+            fs::create_dir_all(&self.release_tmp).map_err(|err| {
+                format!(
+                    "cannot create RELEASE_TMP directory {}: {}",
+                    self.release_tmp.display(),
+                    err
+                )
+            })?;
+            let seq = RUNTIME_CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
+            let eval_args_path = self.release_tmp.join(format!(
+                "{}-{}-{}.eval.vm.args",
+                self.release_name,
+                std::process::id(),
+                seq
+            ));
+            fs::write(&eval_args_path, sanitized.as_bytes()).map_err(|err| {
+                format!(
+                    "failed to write sanitized eval vm.args {}: {}",
+                    eval_args_path.display(),
+                    err
+                )
+            })?;
+            args.push("-args_file".to_string());
+            args.push(eval_args_path.to_string_lossy().into_owned());
+        } else {
+            args.push("-args_file".to_string());
+            args.push(self.release_vm_args.to_string_lossy().into_owned());
+        }
+        Ok(())
     }
 
     fn append_vm_args(&self, args: &mut Vec<String>) -> Result<(), String> {
@@ -504,6 +568,16 @@ impl ReleaseLayout {
 }
 
 impl Invocation {
+    pub fn epmd_port(&self) -> u16 {
+        self.env
+            .get("ERL_EPMD_PORT")
+            .cloned()
+            .or_else(|| env::var("ERL_EPMD_PORT").ok())
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(4369)
+    }
+
     /// Starts `epmd -daemon` directly (without `/bin/sh`) when distribution is
     /// enabled and `epmd` is not already listening.
     pub fn ensure_epmd(&self) -> Result<(), String> {
@@ -511,29 +585,30 @@ impl Invocation {
             return Ok(());
         }
 
-        let port = env::var("ERL_EPMD_PORT")
-            .ok()
-            .and_then(|v| v.parse::<u16>().ok())
-            .unwrap_or(4369);
+        let port = self.epmd_port();
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
 
         if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
             return Ok(());
         }
 
-        let status = Command::new(&self.epmd_path)
+        let mut epmd_cmd = Command::new(&self.epmd_path);
+        epmd_cmd
             .arg("-daemon")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .status()
-            .map_err(|err| {
-                format!(
-                    "failed to start epmd daemon at {}: {}",
-                    self.epmd_path.display(),
-                    err
-                )
-            })?;
+            .stderr(Stdio::inherit());
+        for (k, v) in &self.env {
+            epmd_cmd.env(k, v);
+        }
+
+        let status = epmd_cmd.status().map_err(|err| {
+            format!(
+                "failed to start epmd daemon at {}: {}",
+                self.epmd_path.display(),
+                err
+            )
+        })?;
 
         if !status.success() {
             // Another process may have started epmd concurrently.
@@ -616,6 +691,47 @@ fn detect_rel_name(rel_vsn_dir: &Path) -> Option<String> {
         .collect();
     if names.len() == 1 {
         names.pop()
+    } else {
+        None
+    }
+}
+
+fn strip_vm_args_distribution(raw: &str) -> Option<String> {
+    let mut modified = false;
+    let mut out = String::with_capacity(raw.len());
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        let mut kept: Vec<&str> = Vec::with_capacity(tokens.len());
+        let mut idx = 0;
+        while idx < tokens.len() {
+            match tokens[idx] {
+                "-sname" | "-name" => {
+                    modified = true;
+                    idx += 2; // skip flag and its node name argument
+                }
+                tok => {
+                    kept.push(tok);
+                    idx += 1;
+                }
+            }
+        }
+
+        if !kept.is_empty() {
+            out.push_str(&kept.join(" "));
+            out.push('\n');
+        }
+    }
+
+    if modified {
+        Some(out)
     } else {
         None
     }
@@ -813,5 +929,56 @@ mod tests {
     fn splits_elixir_erl_options_with_quotes() {
         let parts = split_erl_options("+sbt db -env FOO \"bar baz\" 'qux quux'");
         assert_eq!(parts, vec!["+sbt", "db", "-env", "FOO", "bar baz", "qux quux"]);
+    }
+
+    #[test]
+    fn eval_strips_distribution_flags_from_vm_args() {
+        let dir = unique_tmp_dir("eval_vm_args");
+        make_fake_release(&dir, false, None);
+        fs::write(
+            dir.join("releases/0.1.0/vm.args"),
+            "## comment\n+Q 65536\n-sname my_running_node\n-env FOO bar\n",
+        )
+        .unwrap();
+
+        let layout = ReleaseLayout::load(Some(&dir)).unwrap();
+        let inv = layout.build_eval_invocation("1 + 1", &[]).unwrap();
+
+        let args_file_idx = inv
+            .args
+            .iter()
+            .position(|a| a == "-args_file")
+            .expect("eval should still pass -args_file");
+        let eval_args_path = PathBuf::from(&inv.args[args_file_idx + 1]);
+        assert!(eval_args_path.to_string_lossy().contains(".eval.vm.args"));
+
+        let sanitized = fs::read_to_string(&eval_args_path).unwrap();
+        assert!(sanitized.contains("+Q 65536"));
+        assert!(sanitized.contains("-env FOO bar"));
+        assert!(!sanitized.contains("-sname"));
+        assert!(!sanitized.contains("my_running_node"));
+
+        let _ = fs::remove_file(&eval_args_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn epmd_port_resolves_from_manifest_env() {
+        let dir = unique_tmp_dir("epmd_manifest_port");
+        let manifest = r#"{
+            "schema_version": 1,
+            "release_name": "demo",
+            "release_vsn": "0.1.0",
+            "erts_vsn": "15.2",
+            "env": { "ERL_EPMD_PORT": "4370" }
+        }"#;
+        make_fake_release(&dir, false, Some(manifest));
+
+        let layout = ReleaseLayout::load(Some(&dir)).unwrap();
+        let inv = layout.build_start_invocation().unwrap();
+        assert_eq!(inv.epmd_port(), 4370);
+        assert_eq!(inv.env.get("ERL_EPMD_PORT").map(String::as_str), Some("4370"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
