@@ -2,10 +2,10 @@
 
 ## Branches
 
-- `main` tracks tagged releases.
+- `main` tracks tagged releases. Merging a `release/<version>` pull request into `main` triggers Hex publication via `.github/workflows/release.yml` (see `.github/release-runbook.md`) and requires explicit user authorization.
 - `develop` is the integration branch.
-- Create `feature/<description>` from the latest `develop` and target `develop` for features, fixes, documentation, and OpenSpec changes. Avoid agent prefixes such as `codex/` or `pi/`.
-- Leave merges and release tags to the repository owner unless explicitly authorized.
+- Create `feature/<description>` from the latest `develop` and target `develop` for features, fixes, documentation, and OpenSpec changes. Start `release/<version>` from `develop`, target `main`, and merge `main` back into `develop` after publishing. Avoid agent prefixes such as `codex/` or `pi/`.
+- Leave merges, release tags, and Hex publication approvals to the repository owner unless explicitly authorized.
 
 ## OpenSpec workflow
 

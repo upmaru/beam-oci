@@ -72,8 +72,12 @@ See `proposal.md` for motivation and scope. Standard Elixir `mix release` output
   - **Top layer:** Consumer’s assembled Mix release copied to `/app`, exposing `copyTo` / `copyToRegistry` for daemonless `skopeo` pushes.
 - **Why:** Keeps base runtime layers stable across app deploys, ensures `glibc` DNS and TLS work cleanly out of the box, and avoids Docker daemon requirements in CI.
 
-### 5. Dual shipping: Git flake tags + Hex package
-- **Choice:** Tag releases (`v0.1.0`, etc.) in `upmaru/hako` for both Nix flake pinning (`github:upmaru/hako/v0.1.0`) and Hex publishing (`{:hako, "~> 0.1", runtime: false}`). CI builds and tests on native `ubuntu-latest` (`x86_64-linux`) and `ubuntu-24.04-arm` (`aarch64-linux`) runners and pushes `packages.<system>.launcher` to a Nix binary cache (Cachix/Attic) so consuming apps fetch prebuilt `/bin/hako` binaries in seconds.
+### 5. Dual shipping: Hex workload identity (`release.yml`) + Git flake tags
+- **Choice:** Publish `:hako` to Hex.pm using Upmaru’s organization-wide Hex workload identity convention (matching `upmaru/opsmaru-incus`):
+  - `.github/workflows/release.yml` runs on pushes to `main` and publishes only when the push is the merge commit of one `release/<version>` PR matching `@version` in `mix.exs` and a dated `## <version> — YYYY-MM-DD` section in `CHANGELOG.md` (`.github/scripts/release-merge.sh`).
+  - The `hex` job runs in the `release` GitHub Actions environment (deployment branch policy restricted to `main` only) with `id-token: write` and `contents: write`, zero stored `HEX_API_KEY`, and Hex 2.7+ `mix hex.publish --yes --wait` staged approval.
+  - Only after Hex serves both the package and docs (`.github/scripts/wait-for-hex-release.sh`) does `.github/scripts/release-tag.sh` create the lightweight `v<version>` tag at the merge commit and create the GitHub Release — giving Nix flake consumers (`github:upmaru/hako/v<version>`) and Hex consumers (`{:hako, "~> <version>", runtime: false}`) one synchronized version tag.
+  - CI runs on native `ubuntu-24.04` (`x86_64-linux`) and `ubuntu-24.04-arm` (`aarch64-linux`) runners and caches `packages.<system>.launcher` in a Nix binary cache (Cachix/Attic) so consuming apps fetch prebuilt `/bin/hako` binaries in seconds.
 
 ## Risks / Trade-offs
 
