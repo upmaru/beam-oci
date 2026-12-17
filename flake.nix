@@ -67,13 +67,15 @@
               let
                 rel = pkgs.lib.removePrefix (toString ./. + "/") (toString path);
               in
-              rel == "mix.exs"
-              || rel == "mix.lock"
-              || rel == "lib"
-              || pkgs.lib.hasPrefix "lib/hako" rel
-              || rel == "lib/hako.ex"
-              || rel == "test"
-              || pkgs.lib.hasPrefix "test/fixture_app" rel;
+              (rel == "mix.exs"
+                || rel == "mix.lock"
+                || rel == "lib"
+                || pkgs.lib.hasPrefix "lib/hako" rel
+                || rel == "lib/hako.ex"
+                || rel == "test"
+                || pkgs.lib.hasPrefix "test/fixture_app" rel)
+              && !(pkgs.lib.hasPrefix "test/fixture_app/_build" rel
+                || pkgs.lib.hasPrefix "test/fixture_app/deps" rel);
           };
         in
         pkgs.stdenv.mkDerivation {

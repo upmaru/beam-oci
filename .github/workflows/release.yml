@@ -86,7 +86,7 @@ jobs:
           echo "tag=v${VERSION}" >> "${GITHUB_OUTPUT}"
       - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
       # Hex 2.7 or later: workload identity and --wait.
-      - run: nix develop --command sh -c 'mix local.hex --force && mix local.rebar --force && mix deps.get && mix hex.build'
+      - run: nix develop path:. --command sh -c 'mix local.hex --force && mix local.rebar --force && mix deps.get && mix hex.build'
       # Each of the package and its docs is live (Hex serves it) or missing.
       # Only what is missing is uploaded. This reads the public endpoint and
       # needs no credentials.
@@ -104,7 +104,7 @@ jobs:
         if: steps.hex.outputs.package == 'missing'
         run: |
           set -o pipefail
-          nix develop --command mix hex.publish --yes --wait 2>&1 | while IFS= read -r line; do
+          nix develop path:. --command mix hex.publish --yes --wait 2>&1 | while IFS= read -r line; do
             echo "${line}"
             case "${line}" in
               *"staged for approval at "*)
@@ -117,7 +117,7 @@ jobs:
         if: steps.hex.outputs.package == 'live' && steps.hex.outputs.docs == 'missing'
         run: |
           set -o pipefail
-          nix develop --command mix hex.publish docs --yes --wait 2>&1 | while IFS= read -r line; do
+          nix develop path:. --command mix hex.publish docs --yes --wait 2>&1 | while IFS= read -r line; do
             echo "${line}"
             case "${line}" in
               *"staged for approval at "*)

@@ -42,7 +42,7 @@ jobs:
 
       - name: Verify Elixir package, tests, formatting, docs, and Hex build
         run: |
-          nix develop --command sh -c '
+          nix develop path:. --command sh -c '
             set -euo pipefail
             mix local.hex --force
             mix local.rebar --force
@@ -55,7 +55,7 @@ jobs:
 
       - name: Verify Rust PID 1 launcher unit and Mix release integration tests
         run: |
-          nix develop --command sh -c '
+          nix develop path:. --command sh -c '
             set -euo pipefail
             HAKO_REQUIRE_MIX_TESTS=1 cargo test --manifest-path launcher/Cargo.toml
           '
@@ -63,19 +63,19 @@ jobs:
       - name: Build launcher via Nix and verify glibc-only dynamic linkage
         run: |
           set -euo pipefail
-          nix build .#launcher -o result-launcher
+          nix build path:.#launcher -o result-launcher
           ldd_out="$(ldd result-launcher/bin/hako)"
           echo "${ldd_out}"
           echo "${ldd_out}" | grep -q 'libc\.so\.6'
           ! echo "${ldd_out}" | grep -qi 'musl'
 
       - name: Run nix flake check
-        run: nix flake check -L
+        run: nix flake check path:. -L
 
       - name: Run live OCI container integration tests
         run: |
           set -euo pipefail
-          nix run .#fixture-image.copyToDockerDaemon
+          nix run path:.#fixture-image.copyToDockerDaemon
           ./test/container_integration.sh hako-fixture:test
 
       - name: Verify release scripts syntax and version parsing
