@@ -104,6 +104,9 @@
 
             # Build the fixture app release completely offline (only local path dep :hako).
             cd test/fixture_app
+            mkdir -p priv
+            erts_include="$(erl -noshell -eval 'io:format("~s/erts-~s/include", [code:root_dir(), erlang:system_info(version)]), init:stop().')"
+            "$CC" -shared -fPIC -O2 -I"$erts_include" c_src/sodium_probe.c -ldl -o priv/sodium_probe.so
             mix compile
             mix release
             runHook postBuild

@@ -10,6 +10,7 @@ erl_crash.dump
 # Fixture app build outputs
 /test/fixture_app/_build/
 /test/fixture_app/deps/
+/test/fixture_app/priv/
 
 # Rust / Cargo
 /launcher/target/

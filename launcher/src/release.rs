@@ -1,8 +1,10 @@
 use crate::manifest::Manifest;
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -226,8 +228,8 @@ impl ReleaseLayout {
         validate_boot_file(&boot_path)?;
 
         let mut env_map = self.base_env("start", &sys_config);
-        // Ensure RELEASE_TMP exists if writable; runtime.exs or BEAM apps may use it.
-        let _ = fs::create_dir_all(&self.release_tmp);
+        // Best-effort private RELEASE_TMP setup; explicit temp file writes verify ownership/mode strictly.
+        let _ = ensure_private_dir(&self.release_tmp);
 
         let mut args = vec!["-noshell".to_string()];
 
@@ -322,7 +324,7 @@ impl ReleaseLayout {
         validate_boot_file(&boot_path)?;
 
         let mut env_map = self.base_env("eval", &sys_config);
-        let _ = fs::create_dir_all(&self.release_tmp);
+        let _ = ensure_private_dir(&self.release_tmp);
 
         let mut args = vec!["-noshell".to_string()];
 
@@ -404,27 +406,12 @@ impl ReleaseLayout {
         })?;
 
         if let Some(sanitized) = strip_vm_args_distribution(&raw) {
-            fs::create_dir_all(&self.release_tmp).map_err(|err| {
-                format!(
-                    "cannot create RELEASE_TMP directory {}: {}",
-                    self.release_tmp.display(),
-                    err
-                )
-            })?;
-            let seq = RUNTIME_CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
-            let eval_args_path = self.release_tmp.join(format!(
-                "{}-{}-{}.eval.vm.args",
-                self.release_name,
-                std::process::id(),
-                seq
-            ));
-            fs::write(&eval_args_path, sanitized.as_bytes()).map_err(|err| {
-                format!(
-                    "failed to write sanitized eval vm.args {}: {}",
-                    eval_args_path.display(),
-                    err
-                )
-            })?;
+            let eval_args_path = write_secure_temp_file(
+                &self.release_tmp,
+                &format!("{}-eval", self.release_name),
+                ".vm.args",
+                sanitized.as_bytes(),
+            )?;
             args.push("-args_file".to_string());
             args.push(eval_args_path.to_string_lossy().into_owned());
         } else {
@@ -460,37 +447,17 @@ impl ReleaseLayout {
             .map_err(|err| format!("failed to read release sys.config {}: {}", source_file, err))?;
 
         if content.contains("RUNTIME_CONFIG=true") {
-            fs::create_dir_all(&self.release_tmp).map_err(|err| {
-                format!(
-                    "cannot create RELEASE_TMP directory {}: {}",
-                    self.release_tmp.display(),
-                    err
-                )
-            })?;
-
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let seq = RUNTIME_CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
-            let runtime_base = self.release_tmp.join(format!(
-                "{}-{}-{}-{}-{}.runtime",
-                self.release_name,
-                self.release_vsn,
-                ts,
-                std::process::id(),
-                seq
-            ));
-            let runtime_file = format!("{}.config", runtime_base.display());
-
-            fs::write(&runtime_file, content.as_bytes()).map_err(|err| {
-                format!(
-                    "cannot start release because it could not write {}: {}",
-                    runtime_file, err
-                )
-            })?;
-
-            Ok(runtime_base.to_string_lossy().into_owned())
+            let runtime_file = write_secure_temp_file(
+                &self.release_tmp,
+                &format!("{}-{}-runtime", self.release_name, self.release_vsn),
+                ".config",
+                content.as_bytes(),
+            )?;
+            let runtime_file_str = runtime_file.to_string_lossy();
+            let runtime_base = runtime_file_str
+                .strip_suffix(".config")
+                .unwrap_or(&runtime_file_str);
+            Ok(runtime_base.to_string())
         } else {
             Ok(default_base)
         }
@@ -696,37 +663,290 @@ fn detect_rel_name(rel_vsn_dir: &Path) -> Option<String> {
     }
 }
 
-fn strip_vm_args_distribution(raw: &str) -> Option<String> {
-    let mut modified = false;
-    let mut out = String::with_capacity(raw.len());
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                if !parent.as_os_str().is_empty() && !parent.exists() {
+                    ensure_private_dir(parent)?;
+                }
+            }
+            match DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(format!(
+                        "cannot create private RELEASE_TMP directory {}: {}",
+                        dir.display(),
+                        e
+                    ));
+                }
+            }
+        }
+        Err(err) => {
+            return Err(format!(
+                "cannot create private RELEASE_TMP directory {}: {}",
+                dir.display(),
+                err
+            ));
+        }
+    }
 
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            out.push_str(line);
-            out.push('\n');
-            continue;
+    let meta = fs::symlink_metadata(dir).map_err(|err| {
+        format!(
+            "cannot inspect RELEASE_TMP directory {}: {}",
+            dir.display(),
+            err
+        )
+    })?;
+
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "refusing to use RELEASE_TMP {}: path must be a real directory, not a symlink",
+            dir.display()
+        ));
+    }
+
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(format!(
+            "refusing to use RELEASE_TMP {}: owned by uid {} (expected uid {})",
+            dir.display(),
+            meta.uid(),
+            euid
+        ));
+    }
+
+    let mode = meta.mode() & 0o777;
+    if (mode & 0o022) != 0 {
+        return Err(format!(
+            "refusing to use RELEASE_TMP {}: mode {:04o} is group- or world-writable (expected 0700)",
+            dir.display(),
+            mode
+        ));
+    }
+
+    Ok(())
+}
+
+fn random_hex_token() -> String {
+    let mut bytes = [0u8; 16];
+    let filled = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+
+    if !filled {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let pid = std::process::id() as u64;
+        let seq = RUNTIME_CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
+        bytes[0..8].copy_from_slice(&(nanos as u64).to_le_bytes());
+        bytes[8..16].copy_from_slice(&(pid ^ seq.rotate_left(17)).to_le_bytes());
+    }
+
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    hex
+}
+
+fn write_secure_temp_file(
+    dir: &Path,
+    prefix: &str,
+    suffix: &str,
+    contents: &[u8],
+) -> Result<PathBuf, String> {
+    ensure_private_dir(dir)?;
+
+    for _ in 0..16 {
+        let candidate = dir.join(format!("{}-{}{}", prefix, random_hex_token(), suffix));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                file.write_all(contents).map_err(|err| {
+                    let _ = fs::remove_file(&candidate);
+                    format!("failed to write {}: {}", candidate.display(), err)
+                })?;
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to securely create {}: {}",
+                    candidate.display(),
+                    err
+                ));
+            }
+        }
+    }
+
+    Err(format!(
+        "failed to allocate unique temporary file under {}",
+        dir.display()
+    ))
+}
+
+#[derive(Debug)]
+struct VmArgToken {
+    start: usize,
+    end: usize,
+    value: String,
+    was_quoted: bool,
+}
+
+fn tokenize_vm_args_line(line: &str) -> Vec<VmArgToken> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut tokens = Vec::new();
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'#' {
+            break;
         }
 
-        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-        let mut kept: Vec<&str> = Vec::with_capacity(tokens.len());
-        let mut idx = 0;
-        while idx < tokens.len() {
-            match tokens[idx] {
-                "-sname" | "-name" => {
-                    modified = true;
-                    idx += 2; // skip flag and its node name argument
+        let start = i;
+        let mut value = String::new();
+        let mut was_quoted = false;
+        let mut quote: Option<u8> = None;
+
+        while i < len {
+            let b = bytes[i];
+            match quote {
+                Some(q) => {
+                    if b == b'\\' && q == b'"' && i + 1 < len {
+                        i += 1;
+                        let ch = line[i..].chars().next().unwrap();
+                        value.push(ch);
+                        i += ch.len_utf8();
+                    } else if b == q {
+                        quote = None;
+                        i += 1;
+                    } else {
+                        let ch = line[i..].chars().next().unwrap();
+                        value.push(ch);
+                        i += ch.len_utf8();
+                    }
                 }
-                tok => {
-                    kept.push(tok);
-                    idx += 1;
+                None => {
+                    if b.is_ascii_whitespace() || b == b'#' {
+                        break;
+                    } else if b == b'"' || b == b'\'' {
+                        was_quoted = true;
+                        quote = Some(b);
+                        i += 1;
+                    } else if b == b'\\' && i + 1 < len {
+                        i += 1;
+                        let ch = line[i..].chars().next().unwrap();
+                        value.push(ch);
+                        i += ch.len_utf8();
+                    } else {
+                        let ch = line[i..].chars().next().unwrap();
+                        value.push(ch);
+                        i += ch.len_utf8();
+                    }
                 }
             }
         }
 
-        if !kept.is_empty() {
-            out.push_str(&kept.join(" "));
-            out.push('\n');
+        tokens.push(VmArgToken {
+            start,
+            end: i,
+            value,
+            was_quoted,
+        });
+    }
+
+    tokens
+}
+
+fn strip_vm_args_distribution(raw: &str) -> Option<String> {
+    let mut modified = false;
+    let mut skip_next_node_arg = false;
+    let mut env_args_remaining: usize = 0;
+    let mut out = String::with_capacity(raw.len());
+
+    for segment in raw.split_inclusive('\n') {
+        let (line, ending) = match segment.strip_suffix('\n') {
+            Some(l) => match l.strip_suffix('\r') {
+                Some(l_cr) => (l_cr, "\r\n"),
+                None => (l, "\n"),
+            },
+            None => (segment, ""),
+        };
+
+        let tokens = tokenize_vm_args_line(line);
+        let mut remove_spans: Vec<(usize, usize)> = Vec::new();
+
+        for tok in &tokens {
+            if skip_next_node_arg {
+                remove_spans.push((tok.start, tok.end));
+                skip_next_node_arg = false;
+                modified = true;
+                continue;
+            }
+
+            if env_args_remaining > 0 {
+                env_args_remaining -= 1;
+                continue;
+            }
+
+            if !tok.was_quoted && tok.value == "-env" {
+                env_args_remaining = 2;
+                continue;
+            }
+
+            if !tok.was_quoted && (tok.value == "-sname" || tok.value == "-name") {
+                remove_spans.push((tok.start, tok.end));
+                skip_next_node_arg = true;
+                modified = true;
+            }
+        }
+
+        if remove_spans.is_empty() {
+            out.push_str(line);
+            out.push_str(ending);
+        } else {
+            let mut rebuilt = String::with_capacity(line.len());
+            let mut cursor = 0;
+            for (s, e) in remove_spans {
+                let mut trim_start = s;
+                // Collapse leading whitespace directly preceding the removed token
+                // when there is already text before it, or trailing whitespace when at line start.
+                let mut trim_end = e;
+                while trim_end < line.len() && line.as_bytes()[trim_end].is_ascii_whitespace() {
+                    trim_end += 1;
+                }
+                if cursor < trim_start {
+                    rebuilt.push_str(&line[cursor..trim_start]);
+                } else {
+                    trim_start = cursor;
+                    let _ = trim_start;
+                }
+                cursor = trim_end;
+            }
+            if cursor < line.len() {
+                rebuilt.push_str(&line[cursor..]);
+            }
+            let cleaned = rebuilt.trim_end_matches([' ', '\t']);
+            if !cleaned.is_empty() {
+                out.push_str(cleaned);
+                out.push_str(ending);
+            }
         }
     }
 
@@ -858,16 +1078,20 @@ mod tests {
     #[test]
     fn loads_valid_release_and_handles_runtime_config_true() {
         let dir = unique_tmp_dir("runtime_true");
-        let manifest = r#"{
+        let priv_tmp = dir.join("rel_tmp");
+        let manifest = format!(
+            r#"{{
             "schema_version": 1,
             "release_name": "demo",
             "release_vsn": "0.1.0",
             "erts_vsn": "15.2",
             "pre_start": ["Demo.Release.migrate()"],
-            "healthcheck": { "host": "127.0.0.1", "port": 4000, "path": "/health", "timeout_ms": 2000 },
-            "env": { "CUSTOM_FROM_MANIFEST": "yes" }
-        }"#;
-        make_fake_release(&dir, true, Some(manifest));
+            "healthcheck": {{ "host": "127.0.0.1", "port": 4000, "path": "/health", "timeout_ms": 2000 }},
+            "env": {{ "CUSTOM_FROM_MANIFEST": "yes", "RELEASE_TMP": {:?} }}
+        }}"#,
+            priv_tmp.to_str().unwrap()
+        );
+        make_fake_release(&dir, true, Some(&manifest));
 
         let layout = ReleaseLayout::load(Some(&dir)).expect("layout should load");
         assert_eq!(layout.release_name, "demo");
@@ -880,11 +1104,13 @@ mod tests {
             .expect("start invocation should build");
         let sys_cfg = inv.env.get("RELEASE_SYS_CONFIG").unwrap();
         assert!(
-            sys_cfg.contains(".runtime"),
+            sys_cfg.contains("-runtime-"),
             "expected copied runtime sys.config path, got: {}",
             sys_cfg
         );
-        assert!(PathBuf::from(format!("{}.config", sys_cfg)).is_file());
+        let cfg_file = PathBuf::from(format!("{}.config", sys_cfg));
+        assert!(cfg_file.is_file());
+        assert_eq!(fs::symlink_metadata(&cfg_file).unwrap().mode() & 0o777, 0o600);
         assert_eq!(
             inv.env.get("CUSTOM_FROM_MANIFEST").map(String::as_str),
             Some("yes")
@@ -893,7 +1119,6 @@ mod tests {
         assert!(inv.args.contains(&"--no-halt".to_string()));
 
         let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_file(format!("{}.config", sys_cfg));
     }
 
     #[test]
@@ -934,7 +1159,18 @@ mod tests {
     #[test]
     fn eval_strips_distribution_flags_from_vm_args() {
         let dir = unique_tmp_dir("eval_vm_args");
-        make_fake_release(&dir, false, None);
+        let priv_tmp = dir.join("eval_tmp");
+        let manifest = format!(
+            r#"{{
+            "schema_version": 1,
+            "release_name": "eval_demo",
+            "release_vsn": "0.1.0",
+            "erts_vsn": "15.2",
+            "env": {{ "RELEASE_TMP": {:?} }}
+        }}"#,
+            priv_tmp.to_str().unwrap()
+        );
+        make_fake_release(&dir, false, Some(&manifest));
         fs::write(
             dir.join("releases/0.1.0/vm.args"),
             "## comment\n+Q 65536\n-sname my_running_node\n-env FOO bar\n",
@@ -950,7 +1186,9 @@ mod tests {
             .position(|a| a == "-args_file")
             .expect("eval should still pass -args_file");
         let eval_args_path = PathBuf::from(&inv.args[args_file_idx + 1]);
-        assert!(eval_args_path.to_string_lossy().contains(".eval.vm.args"));
+        assert!(eval_args_path.to_string_lossy().ends_with(".vm.args"));
+        let eval_meta = fs::symlink_metadata(&eval_args_path).unwrap();
+        assert_eq!(eval_meta.mode() & 0o777, 0o600);
 
         let sanitized = fs::read_to_string(&eval_args_path).unwrap();
         assert!(sanitized.contains("+Q 65536"));
@@ -959,6 +1197,59 @@ mod tests {
         assert!(!sanitized.contains("my_running_node"));
 
         let _ = fs::remove_file(&eval_args_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_vm_args_preserves_quoted_values_comments_and_env_values() {
+        let vm_args = "\
+## comment -sname ignored
+-env NOTE \"use -name here\"
+-env SINGLE 'use -sname here'
+-env FLAG -name
++Q 65536 # inline -sname comment
+";
+        assert_eq!(strip_vm_args_distribution(vm_args), None);
+
+        let mixed = "-sname live_node -env NOTE \"use -name here\" # keep -name comment\n";
+        let sanitized = strip_vm_args_distribution(mixed).expect("should strip top-level -sname");
+        assert_eq!(
+            sanitized,
+            "-env NOTE \"use -name here\" # keep -name comment\n"
+        );
+    }
+
+    #[test]
+    fn secure_temp_file_rejects_symlink_and_world_writable_dirs() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = unique_tmp_dir("secure_tmp");
+
+        // 1. Symlinked RELEASE_TMP must be rejected
+        let real_target = dir.join("real");
+        fs::create_dir(&real_target).unwrap();
+        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o700)).unwrap();
+        let sym_tmp = dir.join("sym_tmp");
+        symlink(&real_target, &sym_tmp).unwrap();
+
+        let err = write_secure_temp_file(&sym_tmp, "p", ".cfg", b"hi").unwrap_err();
+        assert!(err.contains("symlink"), "unexpected err: {}", err);
+
+        // 2. World-writable RELEASE_TMP must be rejected
+        let open_tmp = dir.join("open_tmp");
+        fs::create_dir(&open_tmp).unwrap();
+        fs::set_permissions(&open_tmp, fs::Permissions::from_mode(0o777)).unwrap();
+
+        let err = write_secure_temp_file(&open_tmp, "p", ".cfg", b"hi").unwrap_err();
+        assert!(err.contains("writable"), "unexpected err: {}", err);
+
+        // 3. Fresh RELEASE_TMP is created 0700 with 0600 files
+        let priv_tmp = dir.join("priv_tmp");
+        let file_path = write_secure_temp_file(&priv_tmp, "p", ".cfg", b"secret").unwrap();
+        assert_eq!(fs::symlink_metadata(&priv_tmp).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::symlink_metadata(&file_path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&file_path).unwrap(), b"secret");
+
         let _ = fs::remove_dir_all(&dir);
     }
 

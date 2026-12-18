@@ -18,12 +18,51 @@ defmodule FixtureApp.Release do
     IO.puts("fixture_app pre_start ok: #{greeting}")
   end
 
+  def tls_echo_server(port, certfile, keyfile) do
+    {:ok, _} = Application.ensure_all_started(:ssl)
+
+    {:ok, listen} =
+      :ssl.listen(port, [
+        :binary,
+        active: false,
+        reuseaddr: true,
+        certfile: String.to_charlist(certfile),
+        keyfile: String.to_charlist(keyfile)
+      ])
+
+    IO.puts("tls_echo_server listening on #{port}")
+    tls_accept_loop(listen)
+  end
+
+  defp tls_accept_loop(listen) do
+    case :ssl.transport_accept(listen) do
+      {:ok, tls_socket} ->
+        spawn(fn ->
+          case :ssl.handshake(tls_socket, 5000) do
+            {:ok, sock} ->
+              case :ssl.recv(sock, 0, 5000) do
+                {:ok, "ping\n"} -> :ssl.send(sock, "pong\n")
+                _ -> :ok
+              end
+
+              :ssl.close(sock)
+
+            _ ->
+              :ssl.close(tls_socket)
+          end
+        end)
+
+        tls_accept_loop(listen)
+
+      {:error, _} ->
+        :ok
+    end
+  end
+
   def runtime_checks do
     crypto_ok =
       byte_size(:crypto.strong_rand_bytes(32)) == 32 and
         match?([{_, _, _} | _], :crypto.info_lib())
-
-    tls_ok = :"tlsv1.3" in Keyword.get(:ssl.versions(), :supported, [])
 
     ssl_cert_file = System.get_env("SSL_CERT_FILE")
 
@@ -37,42 +76,77 @@ defmodule FixtureApp.Release do
         0
       end
 
-    ld_paths =
-      System.get_env("LD_LIBRARY_PATH", "")
-      |> String.split(":", trim: true)
-
-    libsodium_present =
-      Enum.any?(ld_paths, fn dir ->
-        dir
-        |> Path.join("libsodium.so*")
-        |> Path.wildcard()
-        |> Enum.any?(&valid_elf_file?/1)
-      end)
+    {libsodium_loaded, libsodium_version} =
+      case FixtureApp.SodiumProbe.load_libsodium_version() do
+        {:ok, vsn} when is_binary(vsn) and byte_size(vsn) > 0 -> {true, vsn}
+        _ -> {false, ""}
+      end
 
     tzdir = System.get_env("TZDIR", "")
     tzdata_present = tzdir != "" and File.regular?(Path.join(tzdir, "UTC"))
-
     nsswitch_present = File.regular?("/etc/nsswitch.conf")
 
-    localhost_resolves =
-      match?({:ok, _}, :inet.gethostbyname(~c"localhost")) and
-        match?({:ok, host} when is_list(host), :inet.gethostname())
+    {dns_ok, tls_ok} = check_controlled_dns_and_tls()
 
     %{
       crypto_ok: crypto_ok,
-      tls_ok: tls_ok,
       cacerts_count: cacerts_count,
-      libsodium_present: libsodium_present,
+      libsodium_loaded: libsodium_loaded,
+      libsodium_version: libsodium_version,
       tzdata_present: tzdata_present,
       nsswitch_present: nsswitch_present,
-      localhost_resolves: localhost_resolves
+      dns_ok: dns_ok,
+      tls_ok: tls_ok
     }
   end
 
-  defp valid_elf_file?(path) do
-    case File.open(path, [:read, :binary], fn io -> IO.binread(io, 4) end) do
-      {:ok, <<0x7F, "ELF">>} -> true
-      _ -> false
+  defp check_controlled_dns_and_tls do
+    host = System.get_env("FIXTURE_TLS_HOST")
+    port_str = System.get_env("FIXTURE_TLS_PORT")
+    ca_path = System.get_env("FIXTURE_TLS_CA")
+
+    if is_binary(host) and host != "" and is_binary(port_str) and is_binary(ca_path) do
+      host_charlist = String.to_charlist(host)
+      port = String.to_integer(port_str)
+
+      dns_ok =
+        case :inet.gethostbyname(host_charlist) do
+          {:ok, {:hostent, _, _, :inet, 4, addrs}} ->
+            Enum.any?(addrs, fn ip -> ip != {127, 0, 0, 1} end)
+
+          _ ->
+            false
+        end
+
+      tls_ok =
+        with {:ok, _} <- Application.ensure_all_started(:ssl),
+             {:ok, sock} <-
+               :ssl.connect(
+                 host_charlist,
+                 port,
+                 [
+                   :binary,
+                   active: false,
+                   verify: :verify_peer,
+                   cacertfile: String.to_charlist(ca_path),
+                   server_name_indication: host_charlist,
+                   customize_hostname_check: [
+                     match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+                   ]
+                 ],
+                 5000
+               ),
+             :ok <- :ssl.send(sock, "ping\n"),
+             {:ok, "pong\n"} <- :ssl.recv(sock, 0, 5000) do
+          :ssl.close(sock)
+          true
+        else
+          _ -> false
+        end
+
+      {dns_ok, tls_ok}
+    else
+      {false, false}
     end
   end
 
@@ -81,11 +155,12 @@ defmodule FixtureApp.Release do
     greeting = Application.fetch_env!(:fixture_app, :greeting)
     IO.puts("greeting=#{greeting}")
     IO.puts("crypto_ok=#{checks.crypto_ok}")
-    IO.puts("tls_ok=#{checks.tls_ok}")
     IO.puts("cacerts_count=#{checks.cacerts_count}")
-    IO.puts("libsodium_present=#{checks.libsodium_present}")
+    IO.puts("libsodium_loaded=#{checks.libsodium_loaded}")
+    IO.puts("libsodium_version=#{checks.libsodium_version}")
     IO.puts("tzdata_present=#{checks.tzdata_present}")
     IO.puts("nsswitch_present=#{checks.nsswitch_present}")
-    IO.puts("localhost_resolves=#{checks.localhost_resolves}")
+    IO.puts("dns_ok=#{checks.dns_ok}")
+    IO.puts("tls_ok=#{checks.tls_ok}")
   end
 end
