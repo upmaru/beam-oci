@@ -1,0 +1,166 @@
+name: Publish
+# Publishes the Hex package and its docs when main receives the merge of a
+# release/<version> pull request from this repository, then tags the merge
+# v<version> and creates that tag's GitHub Release. Merging the
+# release/<version> pull request into main is the publish decision; it needs
+# user authorization (AGENTS.md). Any other push to main runs the verify job
+# only and publishes nothing. See .github/release-runbook.md.
+#
+# The package and docs are published through Hex's workload identity: the job
+# exchanges its GitHub OIDC token for a short-lived token that can only publish
+# hako, and no API key is stored. The upmaru organization's workload identity
+# on hex.pm accepts only a workflow file named release.yml running in the
+# `release` environment, shared by all its repositories; keep both names.
+# Keep the environment's deployment branch policy limited to main.
+# Hex stages the release for an owner's approval; `mix hex.publish --wait`
+# shows the approval URL, waits for it, and fails if the release is rejected
+# or expires. The workflow uploads only what Hex does not serve yet, and the
+# tag and GitHub Release are created only once the package and docs are live.
+# A rerun uploads again whatever Hex does not serve, so if an earlier run's
+# staged release is still waiting, approve or reject it before rerunning.
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+# One run at a time, never cancelled mid-publish. queue: max keeps up to 100
+# waiting runs instead of letting a later push to main replace a waiting
+# release run.
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+  queue: max
+jobs:
+  verify:
+    name: Verify the release merge
+    if: github.repository == 'upmaru/hako'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      # Read mix.exs, CHANGELOG.md and the tag.
+      contents: read
+      # Read which pull request merged this commit.
+      pull-requests: read
+    outputs:
+      release: ${{ steps.check.outputs.release }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      # release=true only when this push is the merge of one release/<version>
+      # pull request from this repository, <version> is the mix.exs version,
+      # CHANGELOG.md has its dated section and the tag v<version> is missing or
+      # already at this merge. Other pushes give release=false.
+      - name: Check the merge, version, changelog and tag
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/release-merge.sh >> "${GITHUB_OUTPUT}"
+  hex:
+    needs: verify
+    if: needs.verify.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    # Leaves room for the wait for the Hex approval.
+    timeout-minutes: 90
+    # The workload identity accepts release.yml in this environment only; add
+    # required reviewers to it to gate publishing.
+    environment: release
+    permissions:
+      # Push the tag and create the GitHub Release.
+      contents: write
+      # Exchanged with Hex for a token that can only publish this package.
+      id-token: write
+    steps:
+      # The token is passed only to the steps that call GitHub, never left in
+      # the checkout where dependency code could read it.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Release version
+        id: version
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=v${VERSION}" >> "${GITHUB_OUTPUT}"
+      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+      # Hex 2.7 or later: workload identity and --wait.
+      - run: nix develop path:. --command sh -c 'mix local.hex --force && mix local.rebar --force && mix deps.get && mix hex.build'
+      # Each of the package and its docs is live (Hex serves it) or missing.
+      # Only what is missing is uploaded. This reads the public endpoint and
+      # needs no credentials.
+      - name: Check for the Hex release
+        id: hex
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: .github/scripts/hex-release-state.sh "${VERSION}" >> "${GITHUB_OUTPUT}"
+      # No HEX_API_KEY: mix hex.publish exchanges the job's OIDC token for a
+      # token that can only publish hako. It stages the package and docs
+      # together, prints the approval URL, waits for an owner's approval
+      # (renewing the token) and fails if the release is rejected or expires.
+      # The approval URL is also raised as a notice and added to the summary.
+      - name: Publish package and docs
+        if: steps.hex.outputs.package == 'missing'
+        run: |
+          set -o pipefail
+          nix develop path:. --command mix hex.publish --yes --wait 2>&1 | while IFS= read -r line; do
+            echo "${line}"
+            case "${line}" in
+              *"staged for approval at "*)
+                echo "::notice::${line}"
+                echo "${line}" >> "${GITHUB_STEP_SUMMARY}"
+                ;;
+            esac
+          done
+      - name: Publish docs
+        if: steps.hex.outputs.package == 'live' && steps.hex.outputs.docs == 'missing'
+        run: |
+          set -o pipefail
+          nix develop path:. --command mix hex.publish docs --yes --wait 2>&1 | while IFS= read -r line; do
+            echo "${line}"
+            case "${line}" in
+              *"staged for approval at "*)
+                echo "::notice::${line}"
+                echo "${line}" >> "${GITHUB_STEP_SUMMARY}"
+                ;;
+            esac
+          done
+      # Approval can come shortly before Hex serves the release. Nothing below
+      # runs until Hex serves the package and its docs.
+      - name: Wait for Hex to serve the release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: .github/scripts/wait-for-hex-release.sh "${VERSION}"
+      # The tag marks the merge that was published, so it is created only once
+      # Hex serves the release, and before the GitHub Release that needs it.
+      # A tag already at this merge is kept; one anywhere else stops the run.
+      - name: Tag the merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: .github/scripts/release-tag.sh create "${VERSION}"
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG} already exists."
+            exit 0
+          fi
+
+          notes="$(mktemp)"
+          trap 'rm -f "${notes}"' EXIT
+
+          awk -v version="${VERSION}" '
+            /^## / { found = ($2 == version); next }
+            found { print }
+          ' CHANGELOG.md > "${notes}"
+
+          gh release create "${TAG}" \
+            --verify-tag \
+            --title "${TAG}" \
+            --notes-file "${notes}"
