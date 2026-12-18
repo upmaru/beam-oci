@@ -4,7 +4,7 @@
 
 ### Requirement: `mkImage` fails the build when an image would contain a shell
 
-`mkImage` SHALL inspect every file tree and Nix store path the image would ship, including transitive dependencies of `release`, `app`, `packages`, and `extraLibs` and store paths referenced by image configuration, and SHALL fail the Nix build if any contains an executable shell, shell substitute, package manager, or `curl`. The check SHALL apply to both `release` and `exec` images, SHALL cover `/nix/store` as well as `/bin`, and SHALL NOT have an option to disable it. The diagnostic SHALL name the forbidden file and the store path containing it.
+`mkImage` SHALL inspect every file tree and Nix store path the image would ship, including transitive dependencies of `release`, `app`, `packages`, and `extraLibs` and store paths referenced by image configuration, and SHALL fail the Nix build if any contains an executable shell, shell substitute, package manager, `curl`, or `musl` library/loader. The check SHALL apply to both `release` and `exec` images, SHALL cover `/nix/store` as well as `/bin` and `lib/`, and SHALL NOT have an option to disable it. The diagnostic SHALL name the forbidden file and the store path containing it.
 
 #### Scenario: Runtime whose dependencies include bash is rejected
 
