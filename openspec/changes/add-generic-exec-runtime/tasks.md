@@ -1,20 +1,38 @@
 # Tasks
 
-## 1. Unified JSON-only `hako.json` config and `validate` subcommand
+## 1. Enforce shell-less images
 
-- [ ] 1.1 Extend `launcher/src/manifest.rs` (zero new Cargo dependencies) to parse and validate `schema_version: 1` manifests for both `"runtime": "beam"` (default when omitted on Mix releases) and `"runtime": "exec"` (`command` argv array, optional `workdir`, optional `pre_start` list of argv arrays, `healthcheck`, `env`) with deterministic discovery (`--config` > `HAKO_CONFIG` > `releases/<vsn>/hako.json` > `<app_root>/hako.json`) and fail-closed errors on missing explicit `--config` or mixed/invalid fields; verify `cargo test` unit tests cover valid BEAM compatibility, valid `exec` configs, discovery precedence, and malformed/invalid rejection.
-- [ ] 1.2 Add `/bin/hako validate [--config <PATH>]` to `launcher/src/main.rs` and update `healthcheck` discovery to load `hako.json` from either `beam` or `exec` roots while preserving `CLI > process env > manifest.env > manifest.healthcheck > defaults` precedence; verify `cargo test` covers `validate` exit 0 / non-zero diagnostics and `healthcheck` resolution against an `exec` `hako.json`.
+- [ ] 1.1 Add the closure and application-tree content check to `lib/mk-image.nix` for `release` images, with no opt-out and a diagnostic naming the file and store path; verify `nix flake check path:. -L` passes for the existing BEAM fixtures and that their layer digests match those built before the check.
+- [ ] 1.2 Add expected-failure flake checks for an image whose closure contains `bash`, an application tree containing `bin/sh`, and a `bin/sh` symlink to `/bin/hako`; verify each fails for the intended reason on `x86_64-linux` and `aarch64-linux`.
 
-## 2. Generic `exec` runtime execution and `hako run` subcommand
+## 2. `hako.json` config and `validate`
 
-- [ ] 2.1 Implement `launcher/src/exec.rs` and wire `"runtime": "exec"` into `hako start` in `launcher/src/main.rs` to apply `env` defaults without clobbering container env, run `pre_start` argv arrays sequentially via direct `execve` (no `/bin/sh`) under `SupervisorSession` (aborting immediately on non-zero exit or `SIGTERM`/`SIGINT`), and supervise `command` as PID 1 with zombie reaping, signal forwarding, and exit-code propagation; verify `cargo test` integration tests cover sequential `pre_start`, failing `pre_start` abort, `SIGTERM` abort during `pre_start`, and graceful `SIGTERM` exit of the primary process.
-- [ ] 2.2 Implement `hako run [--config <PATH>] [--workdir <DIR>] -- <BIN> [ARGS...]` in `launcher/src/main.rs` for ad-hoc PID 1 supervision without requiring `"command"` in `hako.json`; verify `cargo test` integration tests cover argument passthrough, `--workdir`, `SIGTERM` forwarding, and exit-code propagation.
+- [ ] 2.1 Extend `launcher/src/manifest.rs` (no new Cargo dependencies) to parse `beam` and `exec` manifests, requiring absolute executable paths and rejecting unknown `exec` fields and mixed-runtime fields; verify `cargo test` covers `v0.1.0` manifests, valid `exec` manifests with and without `command`, `prestart`, `"python"` as an executable, and a missing `runtime` with `command`.
+- [ ] 2.2 Implement the five-step discovery order shared by `start`, `healthcheck`, `run`, and `validate`; verify `cargo test` covers each step, missing explicit paths, and no generic fallback when `RELEASE_ROOT` is set.
+- [ ] 2.3 Add `/bin/hako validate [--config <PATH>]` and load `exec` manifests in `healthcheck`; verify `cargo test` covers exit codes, diagnostics, and `CLI > process env > manifest.env > manifest.healthcheck > defaults` precedence.
 
-## 3. Generic OCI image assembly in `lib/mk-image.nix` and fixture verification
+## 3. `exec` runtime and `hako run`
 
-- [ ] 3.1 Extend `lib/mk-image.nix` so `mkImage` supports non-Elixir workloads when `release == null` via `app` / `packages` (symlinking package `bin/*` into `${appRoot}/bin`) plus either checked-in `config = ./hako.json` or inline Nix attributes (`command`, `preStart`, `healthcheck`, `workdir`, `manifestEnv`), validates the resulting `/app/hako.json` at Nix build time with `/bin/hako validate`, and preserves 100% backwards compatibility for BEAM `release` images while sharing `baseLayer`, `launcherLayer`, and `extraLibsLayer`; verify `nix flake check path:. -L` confirms `exec` image config, zero `/bin/sh`/`bash`/`apk`/`apt`/`curl`/`musl`/`nix`, build-time rejection of invalid configs, and identical lower layer digests shared with `fixture-image`.
-- [ ] 3.2 Add a small non-Elixir fixture binary (`test/fixture_exec/`) with a `pre_start` task, HTTP `/health` + `/unhealthy` endpoints, `SIGTERM` handler, and native library/TLS check packaged via `mkImage` in `flake.nix`, plus live Docker integration tests (`test/container_exec_integration.sh`) wired into `.github/workflows/ci.yml` on `x86_64-linux` and `aarch64-linux`; verify live container tests pass `pre_start`, failing `pre_start` abort, `/bin/hako healthcheck`, `hako run`, `--read-only --tmpfs /tmp`, `SIGTERM` graceful exit, and `/bin/sh` rejection on both architectures.
+- [ ] 3.1 Implement `launcher/src/exec.rs` and wire `exec` into `hako start` with `env` defaults, `workdir`, sequential `pre_start`, and supervision; verify integration tests cover ordering, failing `pre_start`, shutdown during `pre_start`, graceful `SIGTERM`, and exit-code propagation.
+- [ ] 3.2 Forward `SIGQUIT`, `SIGHUP`, `SIGUSR1`, and `SIGUSR2` in `exec` mode; verify tests show `SIGHUP` reaches the primary process, does not interrupt `pre_start`, and that BEAM signal behavior is unchanged.
+- [ ] 3.3 Reject `--pre-start`, `--append-pre-start`, and `eval` in `exec` mode while supporting `--skip-pre-start`; verify tests cover each diagnostic and that nothing is executed.
+- [ ] 3.4 Implement `hako run [--config <PATH>] [--workdir <DIR>] -- <BIN> [ARGS...]`; verify tests cover argument passthrough, `--workdir`, use without a manifest, an invalid manifest, signals, exit codes, a whole command string passed as one argument, and invocation through a link named `sh`.
 
-## 4. Multi-language consumer documentation
+## 4. `exec` image assembly
 
-- [ ] 4.1 Update `README.md` with clear, copy-pasteable guides for non-Elixir languages and compiled binaries (Rust, Go, Python, Node/Bun, and generic Linux binaries) covering `hako.json` (`runtime: "exec"`), inline `mkImage` attributes, `hako validate`, and `hako run` alongside the existing Elixir/BEAM Quick Start; verify `mix docs --warnings-as-errors`, `mix hex.build`, and that documented options match `lib/mk-image.nix` and `/bin/hako --help`.
+- [ ] 4.1 Extend `lib/mk-image.nix` with `app`, `packages`, `appRoot`, `config`, and inline manifest attributes, setting `HAKO_CONFIG` and running `/bin/hako validate`; verify flake checks cover image config, custom `appRoot` and `workingDir`, conflicting inputs, duplicate paths, `start` without `command`, and lower layer digests shared with `fixture-image`.
+- [ ] 4.2 Add the build-time runnability check for `command` and `pre_start` executables; verify expected-failure checks cover a missing file, a non-executable file, a missing script interpreter, and a `/lib64/ld-linux-*` binary, and that a static binary passes.
+- [ ] 4.3 Add `test/fixture_exec/` and `test/container_exec_integration.sh`, wired into `.github/workflows/ci.yml`; verify live tests on `x86_64-linux` and `aarch64-linux` cover `pre_start` success and failure, healthcheck, `hako run`, `--read-only --tmpfs /tmp`, signals, TLS and a native library, and `/bin/sh` rejection.
+- [ ] 4.4 Build and run minimal Bun and headless JVM images through `mkImage`; verify both pass the content check and serve `/health` on both architectures before documenting them as supported, and record the result if either fails.
+
+## 5. Guidance and agent skill
+
+- [ ] 5.1 Write `skills/hako-shell-less/references/languages.md` covering shell-dependent features, failure behavior, and argv-based replacements for Elixir/Erlang, Python, Node.js, Bun, Go, Rust, and the JVM; verify container tests exercise the documented calls for every supported runtime, and that Python and Node.js are marked as not yet packageable or verified.
+- [ ] 5.2 Write `skills/hako-shell-less/SKILL.md` with the trigger description, workflow, and no-shell, no-shim, no-bypass rules; verify by giving an agent with the skill at least three tasks that invite shell use (Python, Node.js, and Elixir) and one with a dependency that needs a shell, and recording that it avoids the shell or reports the dependency.
+- [ ] 5.3 Link the guide and skill installation steps from `README.md`; verify the links resolve and that per-language rules are not duplicated outside the shared reference.
+
+## 6. Consumer documentation and project rules
+
+- [ ] 6.1 Update `README.md` with guides for Rust, Go, Zig/C, and static binaries, plus Bun and headless JVM if 4.4 passes, covering `hako.json`, inline attributes, `validate`, `run`, and binaries built outside Nix; verify `mix docs --warnings-as-errors`, `mix hex.build`, and that documented options match `lib/mk-image.nix` and `/bin/hako --help`.
+- [ ] 6.2 Document the new content check in `CHANGELOG.md` and `README.md`, including how to trace a rejected dependency with `nix why-depends`; verify the instructions against the `bash` expected-failure fixture.
+- [ ] 6.3 When archiving, update the `hako-launcher` and `nix-oci-builder` Purpose sections to include `exec` programs; verify `openspec validate --all --strict --no-interactive`.
