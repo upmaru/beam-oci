@@ -155,6 +155,32 @@ fn healthcheck_respects_manifest_env_and_cli_precedence() {
         .unwrap();
     assert!(status.success(), "PORT override healthcheck should succeed");
 
+    // 2b. Manifest env PORT is respected when process env PORT is unset.
+    let manifest_env_port = spawn_one_shot_http("/ready", "HTTP/1.1 200 OK");
+    fs::write(
+        vsn_dir.join("hako.json"),
+        format!(
+            r#"{{
+                "schema_version": 1,
+                "release_name": "hc_app",
+                "release_vsn": "0.1.0",
+                "erts_vsn": "15.2",
+                "healthcheck": {{ "host": "127.0.0.1", "port": 1, "path": "/ready", "timeout_ms": 1500 }},
+                "env": {{ "PORT": "{}" }}
+            }}"#,
+            manifest_env_port
+        ),
+    )
+    .unwrap();
+    let status = Command::new(hako_bin())
+        .args(["healthcheck", "--release-root", dir.to_str().unwrap()])
+        .env_remove("PORT")
+        .env_remove("HAKO_HEALTHCHECK_PORT")
+        .env_remove("HAKO_HEALTHCHECK_PATH")
+        .status()
+        .unwrap();
+    assert!(status.success(), "manifest env PORT healthcheck should succeed");
+
     // 3. CLI --port and --path override both env and hako.json.
     let cli_port = spawn_one_shot_http("/custom", "HTTP/1.1 200 OK");
     let status = Command::new(hako_bin())

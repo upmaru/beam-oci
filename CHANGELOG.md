@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## 0.1.0 — 2026-12-18
 
 - Added `:hako` Mix release step (`Hako.step/1`) and validated `releases/<vsn>/hako.json` (`schema_version: 1`) manifest generator with `strict_shellless` enforcement and zero runtime OTP footprint.
 - Added `/bin/hako` Rust PID 1 launcher dynamically linked against Nix `glibc` with direct `erlexec` boot, `config/runtime.exs` and `vm.args` parity, sequential `pre_start` tasks, `eval`, zombie reaping, `SIGTERM`/`SIGINT` forwarding, and built-in HTTP/1.1 `healthcheck`.

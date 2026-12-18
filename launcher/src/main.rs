@@ -144,11 +144,21 @@ fn cmd_start(mut release_root: Option<PathBuf>, args: &[String]) -> Result<i32, 
         pre_start_tasks.extend(append_pre_start);
     }
 
+    let session = supervisor::SupervisorSession::start()?;
+
     for (task_idx, expr) in pre_start_tasks.iter().enumerate() {
+        if let Some(sig) = session.shutdown_signal() {
+            eprintln!(
+                "hako: received shutdown signal {} before pre_start[{}]; aborting start",
+                sig, task_idx
+            );
+            return Ok(128 + sig);
+        }
         let inv = layout.build_eval_invocation(expr, &[])?;
         let mut cmd = inv.to_command();
-        let outcome = supervisor::run_supervised(&mut cmd)?;
-        if let Some(sig) = outcome.shutdown_signal {
+        let outcome = session.run(&mut cmd)?;
+        drop(inv);
+        if let Some(sig) = outcome.shutdown_signal.or_else(|| session.shutdown_signal()) {
             eprintln!(
                 "hako: received shutdown signal {} during pre_start[{}]; aborting start",
                 sig, task_idx
@@ -168,10 +178,20 @@ fn cmd_start(mut release_root: Option<PathBuf>, args: &[String]) -> Result<i32, 
         }
     }
 
+    if let Some(sig) = session.shutdown_signal() {
+        eprintln!(
+            "hako: received shutdown signal {} before starting main release; aborting start",
+            sig
+        );
+        return Ok(128 + sig);
+    }
+
     let inv = layout.build_start_invocation()?;
     inv.ensure_epmd()?;
     let mut cmd = inv.to_command();
-    Ok(supervisor::run_supervised(&mut cmd)?.exit_code)
+    let exit_code = session.run(&mut cmd)?.exit_code;
+    drop(inv);
+    Ok(exit_code)
 }
 
 fn cmd_eval(mut release_root: Option<PathBuf>, args: &[String]) -> Result<i32, String> {
@@ -215,7 +235,9 @@ fn cmd_eval(mut release_root: Option<PathBuf>, args: &[String]) -> Result<i32, S
     let layout = ReleaseLayout::load(release_root.as_deref())?;
     let inv = layout.build_eval_invocation(&expr, &extra_args)?;
     let mut cmd = inv.to_command();
-    Ok(supervisor::run_supervised(&mut cmd)?.exit_code)
+    let exit_code = supervisor::run_supervised(&mut cmd)?.exit_code;
+    drop(inv);
+    Ok(exit_code)
 }
 
 fn cmd_healthcheck(mut release_root: Option<PathBuf>, args: &[String]) -> Result<i32, String> {
@@ -287,7 +309,7 @@ fn cmd_healthcheck(mut release_root: Option<PathBuf>, args: &[String]) -> Result
 
     let manifest = ReleaseLayout::load_optional_manifest(release_root.as_deref())?;
     let params = resolve_healthcheck_params(
-        manifest.as_ref().map(|m| &m.healthcheck),
+        manifest.as_ref(),
         cli_host,
         cli_port,
         cli_path,
@@ -299,14 +321,24 @@ fn cmd_healthcheck(mut release_root: Option<PathBuf>, args: &[String]) -> Result
 }
 
 fn resolve_healthcheck_params(
-    manifest_hc: Option<&manifest::HealthcheckConfig>,
+    manifest: Option<&manifest::Manifest>,
     cli_host: Option<String>,
     cli_port: Option<u16>,
     cli_path: Option<String>,
     cli_timeout_ms: Option<u64>,
 ) -> Result<HealthcheckParams, String> {
+    let manifest_hc = manifest.map(|m| &m.healthcheck);
+    let env_or_manifest = |key: &str| -> Option<String> {
+        non_empty_env(key).or_else(|| {
+            manifest
+                .and_then(|m| m.env.get(key))
+                .filter(|v| !v.is_empty())
+                .cloned()
+        })
+    };
+
     let host = cli_host
-        .or_else(|| non_empty_env("HAKO_HEALTHCHECK_HOST"))
+        .or_else(|| env_or_manifest("HAKO_HEALTHCHECK_HOST"))
         .or_else(|| manifest_hc.map(|hc| hc.host.clone()))
         .unwrap_or_else(|| DEFAULT_HEALTHCHECK_HOST.to_string());
 
@@ -317,6 +349,16 @@ fn resolve_healthcheck_params(
                 parse_port_env("HAKO_HEALTHCHECK_PORT", &raw)?
             } else if let Some(raw) = non_empty_env("PORT") {
                 parse_port_env("PORT", &raw)?
+            } else if let Some(raw) = manifest
+                .and_then(|m| m.env.get("HAKO_HEALTHCHECK_PORT"))
+                .filter(|v| !v.is_empty())
+            {
+                parse_port_env("HAKO_HEALTHCHECK_PORT", raw)?
+            } else if let Some(raw) = manifest
+                .and_then(|m| m.env.get("PORT"))
+                .filter(|v| !v.is_empty())
+            {
+                parse_port_env("PORT", raw)?
             } else if let Some(hc) = manifest_hc {
                 hc.port
             } else {
@@ -326,14 +368,14 @@ fn resolve_healthcheck_params(
     };
 
     let path = cli_path
-        .or_else(|| non_empty_env("HAKO_HEALTHCHECK_PATH"))
+        .or_else(|| env_or_manifest("HAKO_HEALTHCHECK_PATH"))
         .or_else(|| manifest_hc.map(|hc| hc.path.clone()))
         .unwrap_or_else(|| DEFAULT_HEALTHCHECK_PATH.to_string());
 
     let timeout_ms = match cli_timeout_ms {
         Some(ms) => ms,
         None => {
-            if let Some(raw) = non_empty_env("HAKO_HEALTHCHECK_TIMEOUT_MS") {
+            if let Some(raw) = env_or_manifest("HAKO_HEALTHCHECK_TIMEOUT_MS") {
                 let ms = raw.parse::<u64>().map_err(|_| {
                     format!(
                         "invalid HAKO_HEALTHCHECK_TIMEOUT_MS {:?}: expected positive integer",

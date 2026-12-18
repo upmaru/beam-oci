@@ -62,13 +62,22 @@ pub struct ReleaseLayout {
     pub manifest: Option<Manifest>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Invocation {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub needs_epmd: bool,
     pub epmd_path: PathBuf,
+    temp_files: Vec<PathBuf>,
+}
+
+impl Drop for Invocation {
+    fn drop(&mut self) {
+        for path in &self.temp_files {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 impl ReleaseLayout {
@@ -223,7 +232,8 @@ impl ReleaseLayout {
     }
 
     pub fn build_start_invocation(&self) -> Result<Invocation, String> {
-        let sys_config = self.prepare_sys_config()?;
+        let mut temp_files = Vec::new();
+        let sys_config = self.prepare_sys_config(&mut temp_files)?;
         let boot_path = self.rel_vsn_dir.join(&self.release_boot_script);
         validate_boot_file(&boot_path)?;
 
@@ -307,6 +317,7 @@ impl ReleaseLayout {
             env: env_map,
             needs_epmd,
             epmd_path,
+            temp_files,
         })
     }
 
@@ -319,7 +330,8 @@ impl ReleaseLayout {
             return Err("eval expression must be non-empty".to_string());
         }
 
-        let sys_config = self.prepare_sys_config()?;
+        let mut temp_files = Vec::new();
+        let sys_config = self.prepare_sys_config(&mut temp_files)?;
         let boot_path = self.rel_vsn_dir.join(&self.release_boot_script_clean);
         validate_boot_file(&boot_path)?;
 
@@ -353,7 +365,7 @@ impl ReleaseLayout {
         args.push("RELEASE_LIB".to_string());
         args.push(self.release_root.join("lib").to_string_lossy().into_owned());
 
-        self.append_eval_vm_args(&mut args)?;
+        self.append_eval_vm_args(&mut args, &mut temp_files)?;
 
         args.push("-extra".to_string());
         args.push("--eval".to_string());
@@ -369,10 +381,15 @@ impl ReleaseLayout {
             env: env_map,
             needs_epmd: false,
             epmd_path: self.erts_bin_dir().join("epmd"),
+            temp_files,
         })
     }
 
-    fn append_eval_vm_args(&self, args: &mut Vec<String>) -> Result<(), String> {
+    fn append_eval_vm_args(
+        &self,
+        args: &mut Vec<String>,
+        temp_files: &mut Vec<PathBuf>,
+    ) -> Result<(), String> {
         if let Some(eval_vm_args) = self.lookup_env("RELEASE_EVAL_VM_ARGS") {
             let path = PathBuf::from(&eval_vm_args);
             if !path.is_file() {
@@ -414,6 +431,7 @@ impl ReleaseLayout {
             )?;
             args.push("-args_file".to_string());
             args.push(eval_args_path.to_string_lossy().into_owned());
+            temp_files.push(eval_args_path);
         } else {
             args.push("-args_file".to_string());
             args.push(self.release_vm_args.to_string_lossy().into_owned());
@@ -436,7 +454,7 @@ impl ReleaseLayout {
         }
     }
 
-    fn prepare_sys_config(&self) -> Result<String, String> {
+    fn prepare_sys_config(&self, temp_files: &mut Vec<PathBuf>) -> Result<String, String> {
         let default_base = self
             .lookup_env("RELEASE_SYS_CONFIG")
             .map(|s| s.strip_suffix(".config").unwrap_or(&s).to_string())
@@ -453,11 +471,13 @@ impl ReleaseLayout {
                 ".config",
                 content.as_bytes(),
             )?;
-            let runtime_file_str = runtime_file.to_string_lossy();
-            let runtime_base = runtime_file_str
+            let runtime_base = runtime_file
+                .to_string_lossy()
                 .strip_suffix(".config")
-                .unwrap_or(&runtime_file_str);
-            Ok(runtime_base.to_string())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| runtime_file.to_string_lossy().into_owned());
+            temp_files.push(runtime_file);
+            Ok(runtime_base)
         } else {
             Ok(default_base)
         }
@@ -1118,6 +1138,10 @@ mod tests {
         assert!(inv.args.contains(&"-boot".to_string()));
         assert!(inv.args.contains(&"--no-halt".to_string()));
 
+        // Dropping Invocation cleans up the generated temporary runtime config file.
+        drop(inv);
+        assert!(!cfg_file.exists(), "temporary runtime config should be removed on drop");
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1196,7 +1220,10 @@ mod tests {
         assert!(!sanitized.contains("-sname"));
         assert!(!sanitized.contains("my_running_node"));
 
-        let _ = fs::remove_file(&eval_args_path);
+        // Dropping Invocation removes the sanitized eval vm.args file.
+        drop(inv);
+        assert!(!eval_args_path.exists(), "sanitized eval vm.args should be removed on drop");
+
         let _ = fs::remove_dir_all(&dir);
     }
 

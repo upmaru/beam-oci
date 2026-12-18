@@ -3,8 +3,12 @@ use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 static SIGNAL_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+static SHUTDOWN_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn signal_handler(sig: libc::c_int) {
+    if sig == libc::SIGTERM || sig == libc::SIGINT {
+        let _ = SHUTDOWN_SIGNAL.compare_exchange(0, sig, Ordering::SeqCst, Ordering::Relaxed);
+    }
     let fd = SIGNAL_PIPE_WRITE.load(Ordering::Relaxed);
     if fd >= 0 {
         let byte = (sig & 0xff) as u8;
@@ -45,6 +49,7 @@ impl SignalGuard {
             }
         }
 
+        SHUTDOWN_SIGNAL.store(0, Ordering::SeqCst);
         SIGNAL_PIPE_WRITE.store(write_fd, Ordering::SeqCst);
 
         let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -123,28 +128,60 @@ pub struct RunOutcome {
     pub shutdown_signal: Option<i32>,
 }
 
-/// Spawns `command`, supervises it with PID 1 zombie reaping (`SIGCHLD`) and
-/// `SIGTERM`/`SIGINT` forwarding, waits for the managed child to terminate,
-/// and returns its exit code along with any shutdown signal (`SIGTERM`/`SIGINT`)
-/// received during execution.
+/// Holds process-wide PID 1 signal handlers (`SIGCHLD`, `SIGTERM`, `SIGINT`)
+/// and shutdown state across a multi-step startup sequence (`pre_start` tasks
+/// followed by the main BEAM process) so shutdown signals arriving between
+/// child transitions are never dropped.
+pub struct SupervisorSession {
+    guard: SignalGuard,
+}
+
+impl SupervisorSession {
+    pub fn start() -> Result<Self, String> {
+        Ok(Self {
+            guard: SignalGuard::install()?,
+        })
+    }
+
+    pub fn shutdown_signal(&self) -> Option<i32> {
+        match SHUTDOWN_SIGNAL.load(Ordering::SeqCst) {
+            0 => None,
+            sig => Some(sig),
+        }
+    }
+
+    /// Spawns `command`, supervises it with PID 1 zombie reaping (`SIGCHLD`) and
+    /// `SIGTERM`/`SIGINT` forwarding, waits for the managed child to terminate,
+    /// and returns its exit code along with any shutdown signal received.
+    pub fn run(&self, command: &mut Command) -> Result<RunOutcome, String> {
+        let child = command
+            .spawn()
+            .map_err(|err| format!("failed to spawn {:?}: {}", command.get_program(), err))?;
+        let managed_pid = child.id() as libc::pid_t;
+
+        // If a shutdown signal arrived just before spawn, forward it immediately.
+        if let Some(sig) = self.shutdown_signal() {
+            unsafe {
+                let _ = libc::kill(managed_pid, sig);
+            }
+        }
+
+        let outcome = wait_loop(self.guard.read_fd, managed_pid)?;
+        // `managed_pid` has already been reaped via waitpid(-1, ...); dropping `child`
+        // does not call waitpid in std::process::Child.
+        drop(child);
+        Ok(outcome)
+    }
+}
+
+/// Convenience wrapper for supervising a single child process.
 pub fn run_supervised(command: &mut Command) -> Result<RunOutcome, String> {
-    let guard = SignalGuard::install()?;
-
-    let child = command
-        .spawn()
-        .map_err(|err| format!("failed to spawn {:?}: {}", command.get_program(), err))?;
-    let managed_pid = child.id() as libc::pid_t;
-
-    let outcome = wait_loop(guard.read_fd, managed_pid)?;
-    // `managed_pid` has already been reaped via waitpid(-1, ...); dropping `child`
-    // does not call waitpid in std::process::Child.
-    drop(child);
-    Ok(outcome)
+    let session = SupervisorSession::start()?;
+    session.run(command)
 }
 
 fn wait_loop(read_fd: libc::c_int, managed_pid: libc::pid_t) -> Result<RunOutcome, String> {
     let mut managed_exit: Option<i32> = None;
-    let mut shutdown_signal: Option<i32> = None;
 
     loop {
         // 1. Drain pending signals from the self-pipe and forward SIGTERM/SIGINT.
@@ -161,9 +198,6 @@ fn wait_loop(read_fd: libc::c_int, managed_pid: libc::pid_t) -> Result<RunOutcom
                 for &sig_byte in &buf[..(n as usize)] {
                     let sig = sig_byte as libc::c_int;
                     if sig == libc::SIGTERM || sig == libc::SIGINT {
-                        if shutdown_signal.is_none() {
-                            shutdown_signal = Some(sig);
-                        }
                         unsafe {
                             let _ = libc::kill(managed_pid, sig);
                         }
@@ -209,6 +243,10 @@ fn wait_loop(read_fd: libc::c_int, managed_pid: libc::pid_t) -> Result<RunOutcom
         }
 
         if let Some(exit_code) = managed_exit {
+            let shutdown_signal = match SHUTDOWN_SIGNAL.load(Ordering::SeqCst) {
+                0 => None,
+                sig => Some(sig),
+            };
             return Ok(RunOutcome {
                 exit_code,
                 shutdown_signal,
