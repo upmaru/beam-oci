@@ -4,7 +4,7 @@
 
 ### Requirement: Generic binary and non-Elixir OCI image assembly in `mkImage`
 
-`lib.<system>.mkImage` SHALL support packaging non-Elixir applications and compiled binaries when called without `release` by accepting `app` (root directory copied into `appRoot`, default `/app`) and/or `packages` (Nix derivations whose store closures are layered cleanly) together with either a checked-in `config` (`hako.json` file path) or inline Nix attributes (`command`, `preStart`, `healthcheck`, `workdir`, `env`). `mkImage` SHALL validate the resulting `/app/hako.json` at Nix build time via `/bin/hako validate` and SHALL reuse the exact same lower `glibc`/certs/`tzdata`/`/bin/hako`/`extraLibs` layers as BEAM images.
+`lib.<system>.mkImage` SHALL support packaging non-Elixir applications and compiled binaries when called without `release` by accepting `app` (root directory copied into `appRoot`, default `/app`) and/or `packages` (Nix derivations whose store closures are layered cleanly) together with either a checked-in `config` (`hako.json` file path) or inline Nix attributes (`command`, `preStart`, `healthcheck`, `workdir`, `manifestEnv`, while `env` continues setting OCI container `Config.Env`). `mkImage` SHALL validate the resulting `/app/hako.json` at Nix build time via `/bin/hako validate` and SHALL reuse the exact same lower `glibc`/certs/`tzdata`/`/bin/hako`/`extraLibs` layers as BEAM images.
 
 #### Scenario: Build a shell-less `glibc` image for a non-Elixir binary using inline Nix attributes
 

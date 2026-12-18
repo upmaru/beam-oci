@@ -8,12 +8,17 @@ Provide a single JSON-only `hako.json` configuration contract (`schema_version: 
 
 ### Requirement: JSON-only `hako.json` schema supports both `beam` and `exec` runtimes
 
-`/bin/hako` SHALL parse configuration exclusively from JSON (`hako.json`) using `schema_version: 1`. Existing Elixir manifests omitting `"runtime"` SHALL default to `"beam"`. Generic manifests setting `"runtime": "exec"` SHALL require a non-empty argv array `"command"` and SHALL accept optional `"workdir"`, `"pre_start"` (ordered list of non-empty argv arrays), `"healthcheck"`, and `"env"` defaults.
+`/bin/hako` SHALL parse configuration exclusively from JSON (`hako.json`) using `schema_version: 1`. Existing Elixir manifests omitting `"runtime"` SHALL default to `"beam"`. Generic manifests setting `"runtime": "exec"` SHALL accept an optional non-empty argv array `"command"` (required by `hako start`, optional for `hako run` and `hako healthcheck`) and optional `"workdir"`, `"pre_start"` (ordered list of non-empty argv arrays), `"healthcheck"`, and `"env"` defaults.
 
 #### Scenario: Load a valid `exec` runtime `hako.json`
 
 - **WHEN** `/bin/hako` reads a `hako.json` with `"schema_version": 1`, `"runtime": "exec"`, `"command": ["/app/bin/server", "--port", "8080"]`, `"pre_start": [["/app/bin/migrate", "up"]]`, `"healthcheck": {"port": 8080, "path": "/health"}`, and `"env": {"LOG_LEVEL": "info"}`
 - **THEN** `/bin/hako` accepts the manifest and uses those settings without requiring CLI flags
+
+#### Scenario: Load an `exec` manifest omitting `command` for `hako run` or `healthcheck`
+
+- **WHEN** `/bin/hako run -- /app/bin/worker`, `/bin/hako healthcheck`, or `/bin/hako validate` reads `{"schema_version": 1, "runtime": "exec", "healthcheck": {"port": 8080, "path": "/health"}, "env": {"LOG_LEVEL": "info"}}`
+- **THEN** `/bin/hako` accepts the manifest and applies its `env` and `healthcheck` defaults, while `/bin/hako start` fails with a clear diagnostic stating `"command"` is required
 
 #### Scenario: Preserve backwards compatibility with Elixir `schema_version: 1` manifests
 
@@ -22,7 +27,7 @@ Provide a single JSON-only `hako.json` configuration contract (`schema_version: 
 
 #### Scenario: Reject invalid `exec` manifests cleanly
 
-- **WHEN** a `hako.json` with `"runtime": "exec"` has an empty `"command"` array, a blank executable path, a string instead of an argv array in `"pre_start"`, or an unsupported `"schema_version"`
+- **WHEN** a `hako.json` with `"runtime": "exec"` has an empty `"command": []` array, a blank executable path, a string instead of an argv array in `"pre_start"`, or an unsupported `"schema_version"`
 - **THEN** `/bin/hako` writes a clear diagnostic message to stderr and exits with a non-zero status code
 
 ### Requirement: Deterministic `hako.json` discovery and explicit `--config` / `HAKO_CONFIG` override

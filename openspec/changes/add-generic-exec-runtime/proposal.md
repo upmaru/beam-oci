@@ -16,7 +16,7 @@ Hako's PID 1 supervisor, bounded-timeout HTTP healthcheck, and layered `nix2cont
   - Reuse the existing `/bin/hako healthcheck` probe (CLI > container env > config `env` > config `healthcheck` > defaults) for both `beam` and `exec` runtimes.
 - **Language-agnostic OCI image assembly in `lib.<system>.mkImage`:**
   - Keep `mkImage { release = ...; }` 100% backwards-compatible for Elixir Mix releases.
-  - Allow callers to package arbitrary binaries/apps by passing `app` and/or `packages` with either a checked-in `config = ./hako.json;` file or inline Nix attributes (`command`, `preStart`, `healthcheck`, `workdir`, `env`, serialized to `/app/hako.json` via `builtins.toJSON`), validating the manifest at Nix build time via `/bin/hako validate`.
+  - Allow callers to package arbitrary binaries/apps by passing `app` and/or `packages` with either a checked-in `config = ./hako.json;` file or inline Nix attributes (`command`, `preStart`, `healthcheck`, `workdir`, `manifestEnv`, serialized to `/app/hako.json` via `builtins.toJSON`, while `env` keeps setting OCI container `Config.Env`), validating the manifest at Nix build time via `/bin/hako validate`.
   - Share the exact same cached lower runtime layers (`glibc` + NSS DNS, `libstdc++`, `cacert`, `tzdata`, `/bin/hako`, `extraLibs`) between BEAM and generic `exec` images.
 - **End-to-end verification and multi-language consumer documentation:**
   - Add a non-Elixir fixture binary (HTTP server + pre-start command packaged with `mkImage` and `hako.json`) tested in `nix flake check` and live Docker container integration tests on `x86_64-linux` and `aarch64-linux`.
