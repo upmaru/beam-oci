@@ -1,0 +1,21 @@
+# Elixir / Mix
+/_build/
+/deps/
+/doc/
+/cover/
+*.ez
+*.tar
+erl_crash.dump
+
+# Fixture app build outputs
+/test/fixture_app/_build/
+/test/fixture_app/deps/
+/test/fixture_app/priv/
+
+# Rust / Cargo
+/launcher/target/
+
+# Nix
+/result
+/result-*
+/.direnv/
