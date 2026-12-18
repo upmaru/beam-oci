@@ -1,26 +1,31 @@
 # hako
 
-Shell-less `glibc` OCI image builder, Mix release hook (`:hako` on Hex), and Rust PID 1 launcher (`/bin/hako`) for Elixir/BEAM releases packaged with Nix.
+[![Hex.pm](https://img.shields.io/hexpm/v/hako.svg)](https://hex.pm/packages/hako)
+[![Docs](https://img.shields.io/badge/hex-docs-blue.svg)](https://hexdocs.pm/hako)
+[![CI](https://github.com/upmaru/hako/actions/workflows/ci.yml/badge.svg)](https://github.com/upmaru/hako/actions/workflows/ci.yml)
+[![License](https://img.shields.io/hexpm/l/hako.svg)](https://github.com/upmaru/hako/blob/main/LICENSE)
+
+Package any Elixir/BEAM Mix release into a **shell-less, non-root, `glibc` OCI container image** — with no Dockerfile, no Alpine/`musl`, no `/bin/sh`, and no `curl`.
+
+```text
+mix release (+ Hako.step/1)  ──▶  hako.lib.<system>.mkImage  ──▶  Non-root glibc OCI image
+  writes releases/<vsn>/hako.json    layered via nix2container      boots BEAM directly via /bin/hako
+```
 
 ## Why hako?
 
-- **No Alpine / `musl` breakage** — Runtime images link against Nix `glibc` (with NSS DNS libraries, CA certificates, and tzdata) so host drivers (such as NVIDIA/CUDA) and native NIF libraries work reliably.
-- **No `/bin/sh`, `apk`, `apt`, or `curl`** — `mix release` shell scripts are disabled (`include_executables_for: []`) and replaced by `/bin/hako`, a tiny Rust PID 1 launcher with built-in pre-start task execution, `eval`, and HTTP/1.1 healthchecks.
-- **Cacheable layered OCI images without a Docker daemon** — `lib.<system>.mkImage` builds separated `nix2container` layers (`glibc`/certs/tzdata base, `/bin/hako`, `extraLibs`, and the application release) and exposes `copyTo` for direct registry pushes.
-
-## Components
-
-- **`{:hako, "~> 0.1", runtime: false}` (Hex package)** — Hooks into `mix release` via `steps: [:assemble, &Hako.step/1]`, validates `hako:` release options in `mix.exs`, and writes `releases/<vsn>/hako.json` (`schema_version: 1`) with zero runtime OTP footprint.
-- **`packages.<system>.launcher` (`/bin/hako`)** — Dynamically linked against Nix `glibc` for `x86_64-linux` and `aarch64-linux`. Boots Elixir Mix releases directly via `erts-*/bin/erlexec` (preserving `config/runtime.exs` and `vm.args`), reaps zombies (`SIGCHLD`), forwards `SIGTERM`/`SIGINT` to BEAM, runs sequential `pre_start` tasks, and executes TCP HTTP/1.1 healthchecks.
-- **`lib.<system>.mkImage`** — Reusable `nix2container` OCI builder packaging any Mix release, `/bin/hako`, `glibc`, `cacert`, `tzdata`, `extraLibs`, non-root user (`1001:1001`), and writable `/tmp`.
+- **No Alpine / `musl` surprises** — Images use Nix `glibc` (with NSS DNS modules, CA certificates, and `tzdata`), so native NIFs and host libraries (such as NVIDIA/CUDA drivers) work without `musl` incompatibilities or surprise `apk` breakages.
+- **Zero shell or package managers at runtime** — Mix's generated shell wrappers are disabled (`include_executables_for: []`) and replaced by `/bin/hako`, a tiny Rust PID 1 launcher (~650 KB) that boots `erlexec` directly, reaps zombies, forwards `SIGTERM`/`SIGINT` to BEAM, runs pre-start tasks (like Ecto migrations), and performs built-in HTTP/1.1 healthchecks.
+- **Zero runtime Elixir overhead** — `:hako` is a `runtime: false` build-time release step. It never enters your production release's OTP application tree.
+- **Fast layer caching, no Docker daemon** — `mkImage` separates the stable runtime layers (`glibc`, certs, `tzdata`, `/bin/hako`, `extraLibs`) from your application layer and pushes directly to any OCI registry via `copyTo`.
 
 ---
 
-## Consumer Guide
+## Quick Start (3 Steps)
 
-### 1. Configure `:hako` in `mix.exs`
+### Step 1: Add `:hako` to `mix.exs`
 
-Add `:hako` with `runtime: false` and hook `&Hako.step/1` into your Mix release:
+Add `{:hako, "~> 0.1", runtime: false}` to `deps` and hook `&Hako.step/1` into your release:
 
 ```elixir
 defmodule MyApp.MixProject do
@@ -49,15 +54,8 @@ defmodule MyApp.MixProject do
         steps: [:assemble, &Hako.step/1],
         hako: [
           pre_start: ["MyApp.Release.migrate()"],
-          healthcheck: [
-            host: "127.0.0.1",
-            port: 4000,
-            path: "/health",
-            timeout_ms: 3000
-          ],
-          env: %{
-            "PHX_SERVER" => "true"
-          },
+          healthcheck: [path: "/health", port: 4000],
+          env: %{"PHX_SERVER" => "true"},
           strict_shellless: true
         ]
       ]
@@ -66,27 +64,19 @@ defmodule MyApp.MixProject do
 end
 ```
 
-Supported `hako:` options:
+When you run `MIX_ENV=prod mix release`, Mix assembles your normal OTP release (`.boot`, `sys.config`, `runtime.exs`, `vm.args`, ERTS, consolidated protocols) without shell scripts, and `Hako.step/1` writes `releases/<vsn>/hako.json`.
 
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `pre_start` | `[String.t()]` | `[]` | Ordered Elixir expressions run via `start_clean` + `config/runtime.exs` before booting the release. Any non-zero exit aborts boot. |
-| `healthcheck` | Keyword / Map | `[host: "127.0.0.1", port: 4000, path: "/", timeout_ms: 3000]` | Default HTTP/1.1 `GET` target for `/bin/hako healthcheck`. |
-| `env` | `%{String.t() => String.t()}` | `%{}` | Default environment variables applied when unset in the container environment. |
-| `strict_shellless` | `boolean()` | `false` | Fail `mix release` if `include_executables_for` is non-empty. |
-| `strip_executables` | `boolean()` | `false` | Remove generated `bin/<app>` scripts when `include_executables_for` is non-empty. |
+### Step 2: Add `flake.nix` to build the OCI image
 
-Running `MIX_ENV=prod mix release` writes `releases/<vsn>/hako.json` alongside Mix's standard `.boot`, `sys.config`, `vm.args`, `runtime.exs`, ERTS, and consolidated protocols, while excluding `:hako` from the runtime release.
-
-### 2. Build a layered OCI image in `flake.nix`
-
-Pin a tagged release of `upmaru/hako` in your application's `flake.nix` (`flake.lock`) and call `hako.lib.<system>.mkImage`:
+Pin a tagged release of `hako` and pass your assembled Mix release into `hako.lib.<system>.mkImage`:
 
 ```nix
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.11";
-    hako.url = "github:upmaru/hako/v0.1.0";
+    # Note: upmaru/hako uses SHA-256 Git commits, so pin the release tarball URL
+    # (Nix locks its narHash reproducibly in flake.lock).
+    hako.url = "https://github.com/upmaru/hako/archive/refs/tags/v0.1.0.tar.gz";
   };
 
   outputs = { self, nixpkgs, hako }:
@@ -100,92 +90,172 @@ Pin a tagged release of `upmaru/hako` in your application's `flake.nix` (`flake.
     {
       packages = forAllSystems ({ system, pkgs }:
         let
-          # Your derivation producing the assembled Mix release directory
-          # (e.g., _build/prod/rel/my_app built with `steps: [:assemble, &Hako.step/1]`).
+          # Derivation that builds your Linux Mix release (_build/prod/rel/my_app).
+          # Replace this with your project's Mix release derivation (e.g. mixRelease).
           myAppRelease = pkgs.callPackage ./nix/release.nix { };
         in
         {
           image = hako.lib.${system}.mkImage {
             name = "ghcr.io/your-org/my-app";
-            tag = "0.1.0-${system}";
+            tag = "0.1.0";
             release = myAppRelease;
             releaseName = "my_app";
             extraLibs = [
-              pkgs.libsodium
               pkgs.openssl
+              # Add any native libraries your NIFs need, e.g. pkgs.libsodium, pkgs.vips
             ];
             ports = [ 4000 ];
-            env = {
-              PHX_SERVER = "true";
-            };
-          };
-
-          # Variant overriding Cmd (reuses all lower base/launcher/extraLibs layers)
-          image-ci = hako.lib.${system}.mkImage {
-            name = "ghcr.io/your-org/my-app";
-            tag = "ci-${system}";
-            release = myAppRelease;
-            releaseName = "my_app";
-            extraLibs = [
-              pkgs.libsodium
-              pkgs.openssl
-            ];
-            ports = [ 4000 ];
-            cmd = [
-              "start"
-              "--append-pre-start"
-              "MyApp.Release.seed()"
-            ];
           };
         });
     };
 }
 ```
 
-Key `mkImage` arguments:
+> **Why build the release with Nix Erlang/OTP?**
+> `mkImage` ships Nix's `glibc` under `/nix/store` (no `/lib64/ld-linux-*.so.*` FHS loader). Building your Mix release with Nix's Erlang/OTP (`pkgs.beamMinimal27Packages.erlang` and `elixir`, e.g. via `beamPackages.mixRelease` or inside `nix develop`) ensures `erlexec`, `beam.smp`, and any compiled NIFs link directly against that exact Nix `glibc` closure.
+> If you pass a local prebuilt Nix-compiled release directory (such as `./_build/prod/rel/my_app`, which is typically `.gitignore`d), invoke Nix with `path:.` (e.g. `nix run path:.#image.copyToDockerDaemon`) so Nix reads untracked build artifacts.
 
-- `name` (required), `tag` (default `"latest"`), `release` (required Mix release path/derivation)
-- `releaseName` (optional; `/bin/hako` reads `hako.json` when omitted), `releaseRoot` (default `"/app"`), `releaseTmp` (default `"/tmp/<releaseName>"`)
-- `extraLibs` (default `[]`) — Nix packages whose shared libraries (`lib.getLib`) are layered cleanly and exposed on `LD_LIBRARY_PATH`
-- `entrypoint` (default `[ "/bin/hako" ]`), `cmd` (default `[ "start" ]`)
-- `ports` (default `[ 4000 ]`), `env` (list of `"K=V"` strings or attrset `{ K = "V"; }`)
-- `user` / `group` (default `"app"`), `uid` / `gid` (default `1001`, non-root required), `workingDir` (default `releaseRoot`), `labels` (default `{}`)
+### Step 3: Run, Healthcheck, and Push
 
-### 3. Push without a Docker daemon & merge multi-arch manifests
-
-Images returned by `mkImage` expose `nix2container`'s `copyTo` and `copyToDockerDaemon` runners. On each native runner (`x86_64-linux` and `aarch64-linux`), push the architecture-specific image directly to your OCI registry with zero Docker daemon:
+**Test locally with Docker (works with a read-only root filesystem):**
 
 ```bash
-# On x86_64-linux runner:
+# Load the image into your local Docker daemon
+nix run .#image.copyToDockerDaemon
+
+# Run your app (pre_start migrations run automatically before BEAM starts)
+docker run --rm \
+  --read-only \
+  --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+  -p 4000:4000 \
+  -e DATABASE_URL="ecto://..." \
+  -e SECRET_KEY_BASE="..." \
+  ghcr.io/your-org/my-app:0.1.0
+```
+
+**Run a one-off Elixir task (`eval`) without `/bin/sh`:**
+
+```bash
+docker run --rm \
+  -e DATABASE_URL="ecto://..." \
+  ghcr.io/your-org/my-app:0.1.0 \
+  eval "MyApp.Release.seed()"
+```
+
+**Healthcheck in Docker Compose or Kubernetes (no `curl` needed):**
+
+```yaml
+# Docker Compose
+healthcheck:
+  test: ["CMD", "/bin/hako", "healthcheck"]
+  interval: 10s
+  timeout: 3s
+  retries: 3
+```
+
+```yaml
+# Kubernetes livenessProbe / readinessProbe
+readinessProbe:
+  exec:
+    command: ["/bin/hako", "healthcheck"]
+  periodSeconds: 10
+  timeoutSeconds: 3
+```
+
+**Push directly to a registry in CI (no Docker daemon required):**
+
+```bash
+# On x86_64-linux runner
 nix run .#image.copyTo -- \
   --dest-creds "${REGISTRY_USER}:${REGISTRY_TOKEN}" \
   "docker://ghcr.io/your-org/my-app:0.1.0-amd64"
 
-# On aarch64-linux runner:
+# On aarch64-linux runner
 nix run .#image.copyTo -- \
   --dest-creds "${REGISTRY_USER}:${REGISTRY_TOKEN}" \
   "docker://ghcr.io/your-org/my-app:0.1.0-arm64"
-```
 
-Then publish a multi-arch OCI manifest index pointing at both digests:
-
-```bash
+# Publish a multi-arch manifest pointing to both images
 docker buildx imagetools create \
   -t ghcr.io/your-org/my-app:0.1.0 \
   ghcr.io/your-org/my-app:0.1.0-amd64 \
   ghcr.io/your-org/my-app:0.1.0-arm64
 ```
 
-For local testing against Docker Desktop or OrbStack:
+---
 
-```bash
-nix run .#image.copyToDockerDaemon
-docker run --rm --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 -p 4000:4000 ghcr.io/your-org/my-app:0.1.0-arm64
+## Common Patterns
+
+### Phoenix + Ecto Migrations
+
+Keep your standard `MyApp.Release` module (the same one generated by `mix phx.gen.release`):
+
+```elixir
+defmodule MyApp.Release do
+  @app :my_app
+
+  def migrate do
+    Application.load(@app)
+
+    for repo <- Application.fetch_env!(@app, :ecto_repos) do
+      {:ok, _, _} = Ecto.Migrator.with_repo(repo, &Ecto.Migrator.run(&1, :up, all: true))
+    end
+  end
+end
+```
+
+Configure `pre_start: ["MyApp.Release.migrate()"]` in `mix.exs`. On container startup, `/bin/hako start` runs `MyApp.Release.migrate()` with `config/runtime.exs` loaded (`DATABASE_URL`, secrets, etc.). If migrations fail, `/bin/hako` exits immediately with the non-zero status code without starting the server.
+
+### Image Variants Sharing Cached Layers
+
+Need a staging or CI image with extra startup tasks? Override `cmd` in `mkImage` — all lower layers (`glibc`, certs, `/bin/hako`, `extraLibs`, and your app) stay 100% cache-identical:
+
+```nix
+image-ci = hako.lib.${system}.mkImage {
+  name = "ghcr.io/your-org/my-app";
+  tag = "ci";
+  release = myAppRelease;
+  releaseName = "my_app";
+  extraLibs = [ pkgs.openssl ];
+  cmd = [ "start" "--append-pre-start" "MyApp.Release.seed()" ];
+};
 ```
 
 ---
 
-## `/bin/hako` CLI Reference
+## Configuration Reference
+
+### `mix.exs` (`hako:` release options)
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pre_start` | `[String.t()]` | `[]` | Ordered Elixir expressions run sequentially via `start_clean` + `config/runtime.exs` before booting the server. Non-zero exit or `SIGTERM` aborts startup. |
+| `healthcheck` | Keyword / Map | `[host: "127.0.0.1", port: 4000, path: "/", timeout_ms: 3000]` | Default HTTP/1.1 `GET` probe target for `/bin/hako healthcheck`. |
+| `env` | `%{String.t() => String.t()}` | `%{}` | Default environment variables applied when unset in the container environment. |
+| `strict_shellless` | `boolean()` | `false` | Fail `mix release` if `include_executables_for` is non-empty. |
+| `strip_executables` | `boolean()` | `false` | Remove generated `bin/<app>` scripts when `include_executables_for` is non-empty. |
+
+### `hako.lib.<system>.mkImage` Options
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `name` | *(required)* | OCI image name (e.g. `"ghcr.io/your-org/my-app"`). |
+| `tag` | `"latest"` | OCI image tag. |
+| `release` | *(required)* | Path or derivation containing the assembled Mix release. |
+| `releaseName` | `null` | Sets `RELEASE_NAME` (when omitted, `/bin/hako` reads `hako.json`). |
+| `releaseRoot` | `"/app"` | Container path where the Mix release is copied. |
+| `releaseTmp` | `"/tmp/<releaseName>"` | Writable temp directory for `RELEASE_TMP`. |
+| `extraLibs` | `[]` | Extra Nix library packages (e.g. `[ pkgs.libsodium pkgs.openssl ]`) layered cleanly and added to `LD_LIBRARY_PATH`. |
+| `entrypoint` | `[ "/bin/hako" ]` | OCI `Entrypoint`. |
+| `cmd` | `[ "start" ]` | OCI `Cmd`. |
+| `ports` | `[ 4000 ]` | List of TCP port numbers exposed in OCI `ExposedPorts`. |
+| `env` | `[]` | Extra environment variables as an attrset `{ KEY = "VAL"; }` or list `[ "KEY=VAL" ]`. |
+| `user` / `group` | `"app"` / `"app"` | Non-root user/group names written to `/etc/passwd` and `/etc/group`. |
+| `uid` / `gid` | `1001` / `1001` | Non-root numeric UID/GID (must be non-zero). |
+| `workingDir` | `releaseRoot` | OCI `WorkingDir`. |
+| `labels` | `{}` | Optional OCI `Labels` attrset. |
+
+### `/bin/hako` CLI Reference
 
 ```text
 hako [--release-root <PATH>] start [--pre-start <EXPR>]... [--append-pre-start <EXPR>]... [--skip-pre-start]
@@ -194,9 +264,12 @@ hako [--release-root <PATH>] healthcheck [--host <HOST>] [--port <PORT>] [--path
 hako --version | --help
 ```
 
-- **`start`**: Runs `pre_start` tasks sequentially (from CLI `--pre-start` override or `hako.json`, plus any `--append-pre-start`), aborting with the failing task's exit code on error. Then boots the Mix release directly via `erts-*/bin/erlexec`, acting as PID 1 to reap orphaned child processes and forward `SIGTERM`/`SIGINT` to BEAM.
-- **`eval <EXPR>`**: Runs a one-off Elixir expression via `start_clean` with `config/runtime.exs` loaded and exits with BEAM's exit code.
-- **`healthcheck`**: Sends an HTTP/1.1 `GET` over TCP with bounded timeout; exits `0` on HTTP 2xx/3xx and non-zero on 4xx/5xx, timeout, or connection error. Precedence: CLI flags > environment (`HAKO_HEALTHCHECK_HOST`, `HAKO_HEALTHCHECK_PORT`, `PORT`, `HAKO_HEALTHCHECK_PATH`, `HAKO_HEALTHCHECK_TIMEOUT_MS`) > `hako.json` > defaults (`127.0.0.1:4000/`, `3000ms`).
+- **`start`**: Runs `pre_start` expressions sequentially, then boots BEAM via `erts-*/bin/erlexec` (preserving `config/runtime.exs`, `vm.args`, and Erlang distribution without `/bin/sh`). Acts as PID 1 to reap zombies (`SIGCHLD`) and forward `SIGTERM`/`SIGINT` to BEAM.
+- **`eval <EXPR>`**: Runs a single Elixir expression via `start_clean` with `config/runtime.exs` loaded and exits with BEAM's exit code.
+- **`healthcheck`**: Issues a bounded-timeout HTTP/1.1 `GET` over TCP (including bounded DNS lookup). Exits `0` for HTTP 2xx/3xx and non-zero for 4xx/5xx, timeouts, or connection errors.
+  - Precedence: CLI flags → container env (`HAKO_HEALTHCHECK_*`, `PORT`) → `hako.json` `healthcheck` → built-in defaults (`127.0.0.1:4000/`, `3000ms`).
+
+---
 
 ## Development & Verification
 
@@ -211,9 +284,9 @@ mix docs --warnings-as-errors
 HAKO_REQUIRE_MIX_TESTS=1 cargo test --manifest-path launcher/Cargo.toml
 
 # Nix flake checks (glibc-only ldd check + shell-less OCI layer/config audit)
-nix flake check -L
+nix flake check path:. -L
 
-# Live OCI container integration tests
-nix run .#fixture-image.copyToDockerDaemon
+# Live OCI container integration tests (dlopen, DNS, TLS, healthcheck, SIGTERM, --read-only)
+nix run path:.#fixture-image.copyToDockerDaemon
 ./test/container_integration.sh hako-fixture:test
 ```
