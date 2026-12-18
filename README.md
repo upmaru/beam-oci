@@ -111,8 +111,9 @@ Pin a tagged release of `hako` and pass your assembled Mix release into `hako.li
 }
 ```
 
-> **Already building your Linux Mix release outside Nix (e.g. in CI)?**
-> You can also pass a prebuilt release directory directly to `release = ./_build/prod/rel/my_app;` — `mkImage` only needs the assembled Mix release directory produced with `Hako.step/1`.
+> **Why build the release with Nix Erlang/OTP?**
+> `mkImage` ships Nix's `glibc` under `/nix/store` (no `/lib64/ld-linux-*.so.*` FHS loader). Building your Mix release with Nix's Erlang/OTP (`pkgs.beamMinimal27Packages.erlang` and `elixir`, e.g. via `beamPackages.mixRelease` or inside `nix develop`) ensures `erlexec`, `beam.smp`, and any compiled NIFs link directly against that exact Nix `glibc` closure.
+> If you pass a local prebuilt Nix-compiled release directory (such as `./_build/prod/rel/my_app`, which is typically `.gitignore`d), invoke Nix with `path:.` (e.g. `nix run path:.#image.copyToDockerDaemon`) so Nix reads untracked build artifacts.
 
 ### Step 3: Run, Healthcheck, and Push
 
@@ -266,7 +267,7 @@ hako --version | --help
 - **`start`**: Runs `pre_start` expressions sequentially, then boots BEAM via `erts-*/bin/erlexec` (preserving `config/runtime.exs`, `vm.args`, and Erlang distribution without `/bin/sh`). Acts as PID 1 to reap zombies (`SIGCHLD`) and forward `SIGTERM`/`SIGINT` to BEAM.
 - **`eval <EXPR>`**: Runs a single Elixir expression via `start_clean` with `config/runtime.exs` loaded and exits with BEAM's exit code.
 - **`healthcheck`**: Issues a bounded-timeout HTTP/1.1 `GET` over TCP (including bounded DNS lookup). Exits `0` for HTTP 2xx/3xx and non-zero for 4xx/5xx, timeouts, or connection errors.
-  - Precedence: CLI flags → container env (`HAKO_HEALTHCHECK_*`, `PORT`) → `hako.json` `env` → `hako.json` `healthcheck` → built-in defaults (`127.0.0.1:4000/`, `3000ms`).
+  - Precedence: CLI flags → container env (`HAKO_HEALTHCHECK_*`, `PORT`) → `hako.json` `healthcheck` → built-in defaults (`127.0.0.1:4000/`, `3000ms`).
 
 ---
 
