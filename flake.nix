@@ -389,6 +389,63 @@
             command = [ "/app/bin/fhs-bin" ];
           };
 
+          # Valid app with container-absolute directory symlink (/app/current -> /app/releases/v1)
+          dirSymlinkApp = pkgs.runCommand "hako-dir-symlink-app" { } ''
+            mkdir -p "$out/releases/v1/bin"
+            cp "${staticApp}/bin/static-exit" "$out/releases/v1/bin/server"
+            chmod 0755 "$out/releases/v1/bin/server"
+            ln -s /app/releases/v1 "$out/current"
+          '';
+          dirSymlinkExecImage = mkImage {
+            name = "hako-dir-symlink-exec";
+            tag = "test";
+            app = dirSymlinkApp;
+            command = [ "/app/current/bin/server" ];
+          };
+
+          # Script whose executable interpreter chains to a missing runtime (#! -> #!/missing/runtime)
+          chainedMissingInterpApp = pkgs.runCommand "hako-bad-chained-interp-app" { } ''
+            mkdir -p "$out/bin"
+            printf '#!/app/bin/interp\nrun\n' > "$out/bin/run-script"
+            printf '#!/missing/runtime\nrun\n' > "$out/bin/interp"
+            chmod 0755 "$out/bin/run-script" "$out/bin/interp"
+          '';
+          badChainedInterpImage = mkImage {
+            name = "hako-bad-chained-interp";
+            tag = "test";
+            app = chainedMissingInterpApp;
+            command = [ "/app/bin/run-script" ];
+          };
+
+          # Script whose interpreter is executable but neither ELF nor #!
+          invalidInterpFormatApp = pkgs.runCommand "hako-bad-interp-format-app" { } ''
+            mkdir -p "$out/bin"
+            printf '#!/app/bin/not-a-real-interp\nrun\n' > "$out/bin/run-script"
+            printf 'plain text not elf or shebang\n' > "$out/bin/not-a-real-interp"
+            chmod 0755 "$out/bin/run-script" "$out/bin/not-a-real-interp"
+          '';
+          badInvalidInterpFormatImage = mkImage {
+            name = "hako-bad-interp-format";
+            tag = "test";
+            app = invalidInterpFormatApp;
+            command = [ "/app/bin/run-script" ];
+          };
+
+          # Package shipping a nested shell under share/tools/bin/sh
+          pkgWithNestedShell = pkgs.runCommand "hako-pkg-nested-shell" { } ''
+            mkdir -p "$out/bin" "$out/share/tools/bin"
+            cp "${staticApp}/bin/static-exit" "$out/bin/server"
+            chmod 0755 "$out/bin/server"
+            printf '#!/bin/sh\necho nope\n' > "$out/share/tools/bin/sh"
+            chmod 0755 "$out/share/tools/bin/sh"
+          '';
+          badNestedShellPkgImage = mkImage {
+            name = "hako-bad-nested-shell";
+            tag = "test";
+            packages = [ pkgWithNestedShell ];
+            command = [ "/app/bin/server" ];
+          };
+
           mkExpectedRunnabilityFailureCheck =
             {
               name,
@@ -624,6 +681,13 @@
             expectedStorePattern = "-hako-app-root-raw";
           };
 
+          content-check-rejects-nested-shell = mkExpectedContentFailureCheck {
+            name = "hako-content-check-rejects-nested-shell";
+            image = badNestedShellPkgImage;
+            expectedPattern = "/share/tools/bin/sh";
+            expectedStorePattern = "-hako-pkg-nested-shell";
+          };
+
           exec-image-audit =
             let
               conflictMix = builtins.tryEval (
@@ -692,8 +756,9 @@
                 and (."image-config".Env | any(. == "HAKO_CONFIG=/srv/app/hako.json"))
               ' "$custom_img" >/dev/null
 
-              # 4. Verify static binary image builds and passes runnability check
+              # 4. Verify static binary and container-absolute directory-symlink images pass runnability check
               test -f "$static_img"
+              test -f "${dirSymlinkExecImage}"
 
               # 5. Verify duplicate package paths fail staging clearly
               set +e
@@ -738,6 +803,18 @@
             name = "hako-exec-check-rejects-fhs-elf-interp";
             image = badFhsInterpImage;
             expectedPatterns = [ "/app/bin/fhs-bin" "/lib64/ld-linux-x86-64.so.2" ];
+          };
+
+          exec-check-rejects-chained-missing-interp = mkExpectedRunnabilityFailureCheck {
+            name = "hako-exec-check-rejects-chained-missing-interp";
+            image = badChainedInterpImage;
+            expectedPatterns = [ "/app/bin/interp" "/missing/runtime" ];
+          };
+
+          exec-check-rejects-invalid-interp-format = mkExpectedRunnabilityFailureCheck {
+            name = "hako-exec-check-rejects-invalid-interp-format";
+            image = badInvalidInterpFormatImage;
+            expectedPatterns = [ "/app/bin/not-a-real-interp" "neither an ELF binary nor a #! script" ];
           };
         }
       );

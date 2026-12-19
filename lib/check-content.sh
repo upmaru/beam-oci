@@ -29,34 +29,44 @@ report_forbidden() {
   failures=$((failures + 1))
 }
 
-# 1. Inspect the entire staged application tree ($app_root).
-while IFS= read -r -d '' entry; do
-  rel="${entry#"$app_root"}"
-  base="$(basename "$entry")"
+scan_tree() {
+  local tree_root="$1"
+  local tree_kind="$2"
+  local report_prefix="$3"
 
-  # Check musl libraries/loaders in the application tree.
-  case "$rel" in
-    */lib/*musl*|*/lib64/*musl*|*/ld-musl-*)
-      report_forbidden "musl library/loader in application tree" "$rel" "$app_root"
-      ;;
-  esac
+  while IFS= read -r -d '' entry; do
+    local rel="${entry#"$tree_root"}"
+    local display_path="${report_prefix}${rel}"
+    local base
+    base="$(basename "$entry")"
 
-  if is_forbidden_name "$base"; then
-    # Reject any symlink (including dangling symlinks such as bin/sh -> /bin/hako),
-    # any executable file, or any file under bin/, sbin/, or libexec/.
-    if [ -L "$entry" ] || [ -x "$entry" ]; then
-      report_forbidden "forbidden executable or symlink in application tree" "$rel" "$app_root"
-    else
-      case "$rel" in
-        */bin/*|*/sbin/*|*/libexec/*)
-          report_forbidden "forbidden file in bin/sbin/libexec of application tree" "$rel" "$app_root"
-          ;;
-      esac
+    # Check musl libraries/loaders anywhere in the tree.
+    case "$rel" in
+      */lib/*musl*|*/lib64/*musl*|*/ld-musl-*)
+        report_forbidden "musl library/loader in ${tree_kind}" "$display_path" "$tree_root"
+        ;;
+    esac
+
+    if is_forbidden_name "$base"; then
+      # Reject any symlink (including dangling symlinks such as bin/sh -> /bin/hako),
+      # any executable file anywhere in the tree, or any file under bin/, sbin/, or libexec/.
+      if [ -L "$entry" ] || [ -x "$entry" ]; then
+        report_forbidden "forbidden executable or symlink in ${tree_kind}" "$display_path" "$tree_root"
+      else
+        case "$rel" in
+          */bin/*|*/sbin/*|*/libexec/*)
+            report_forbidden "forbidden file in bin/sbin/libexec of ${tree_kind}" "$display_path" "$tree_root"
+            ;;
+        esac
+      fi
     fi
-  fi
-done < <(find "$app_root" \( -type f -o -type l \) -print0)
+  done < <(find "$tree_root" \( -type f -o -type l \) -print0)
+}
 
-# 2. Inspect every Nix store path in the full runtime closure.
+# 1. Inspect the entire staged application tree ($app_root).
+scan_tree "$app_root" "application tree" ""
+
+# 2. Inspect every Nix store path in the full runtime closure recursively.
 while IFS= read -r store_path; do
   [ -z "$store_path" ] && continue
 
@@ -81,24 +91,7 @@ while IFS= read -r store_path; do
   esac
 
   if [ -d "$store_path" ]; then
-    for subdir in bin sbin libexec usr/bin usr/sbin usr/libexec; do
-      if [ -d "$store_path/$subdir" ]; then
-        while IFS= read -r -d '' entry; do
-          base="$(basename "$entry")"
-          if is_forbidden_name "$base"; then
-            report_forbidden "forbidden executable or symlink in Nix store closure" "$entry" "$store_path"
-          fi
-        done < <(find "$store_path/$subdir/" \( -type f -o -type l \) -print0)
-      fi
-    done
-
-    for libdir in lib lib64 usr/lib usr/lib64; do
-      if [ -d "$store_path/$libdir" ]; then
-        while IFS= read -r -d '' entry; do
-          report_forbidden "musl library/loader in Nix store closure" "$entry" "$store_path"
-        done < <(find "$store_path/$libdir/" \( -type f -o -type l \) -name '*musl*' -print0)
-      fi
-    done
+    scan_tree "$store_path" "Nix store closure" "$store_path"
   elif [ -L "$store_path" ] || [ -x "$store_path" ]; then
     if is_forbidden_name "$store_name"; then
       report_forbidden "forbidden executable store path in runtime closure" "$store_path" "$store_path"

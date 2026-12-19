@@ -24,7 +24,7 @@ Runtime packaging support in `mkImage` is tracked separately from the per-langua
 ## General Rules Across All Languages
 
 1. **Always pass an explicit argv array with an absolute executable path** (e.g., `["/app/bin/convert", input, output]`). `hako` images do not rely on `PATH` lookup or `/bin/sh` parsing.
-2. **List external CLI tools in `mkImage`'s `packages`** so their binaries are linked into `<appRoot>/bin/<name>` and audited by the content check.
+2. **Ship external CLI tools according to image mode:** for `exec` images, add them to `mkImage`'s `packages` so their binaries are linked into `<appRoot>/bin/<name>`; for BEAM (`release`) images, `mkImage` forbids combining `release` with `packages`, so include required CLI binaries inside your release tree (e.g., `$out/bin/<name>` in your release derivation) or its runtime dependencies and pass shared libraries via `extraLibs`. Both modes are audited by the same shell-less content check.
 3. **Run build/package-manager scripts at build time**, never as container startup commands (`mix assets.deploy`, `npm run build`, `bun run build`, `cargo build`, etc.).
 4. **Never add a shell, a shell shim, or a `/bin/sh` symlink** — `mkImage` fails the build if any enters the application tree or Nix store closure.
 
@@ -48,7 +48,8 @@ Runtime packaging support in `mkImage` is tracked separately from the per-langua
 {out, 0} = System.shell("convert #{input} #{output}")
 :os.cmd(~c"convert #{input} #{output}")
 
-# Good (direct execve, explicit argv, absolute path)
+# Good (direct execve, explicit argv, absolute path; bundle the binary in your
+# release tree or its runtime dependencies—do not pass `packages` with `release`)
 {out, 0} = System.cmd("/app/bin/convert", [input, output])
 ```
 

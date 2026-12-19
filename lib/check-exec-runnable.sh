@@ -9,6 +9,9 @@ cmd_invokes_start="$5"
 rootfs_base="$6"
 launcher_root="$7"
 
+MAX_SYMLINK_HOPS=40
+MAX_INTERPRETER_DEPTH=4
+
 # 1. Run /bin/hako validate against the staged manifest.
 "$hako_bin" validate --config "$manifest_path"
 
@@ -20,93 +23,144 @@ if [ "$cmd_invokes_start" = "true" ]; then
   fi
 fi
 
-normalize_abs_path() {
-  local raw="$1"
-  local IFS='/'
-  local -a parts=()
-  local -a stack=()
-  read -r -a parts <<< "$raw"
-  for part in "${parts[@]}"; do
-    case "$part" in
-      ""|".") ;;
-      "..")
-        if [ "${#stack[@]}" -gt 0 ]; then
-          unset 'stack[${#stack[@]}-1]'
-          stack=("${stack[@]}")
+# Looks up a single container path whose parent prefix is already symlink-free.
+# Prints the matching host path across the shipped image roots or verified Nix store.
+lookup_in_roots() {
+  local container_path="$1"
+
+  case "$container_path" in
+    /nix/store/*)
+      local store_root
+      store_root="$(printf '%s\n' "$container_path" | cut -d/ -f1-4)"
+      if ! grep -qxF -- "$store_root" "$store_paths_file"; then
+        return 1
+      fi
+      if [ -e "$container_path" ] || [ -L "$container_path" ]; then
+        printf '%s\n' "$container_path"
+        return 0
+      fi
+      return 1
+      ;;
+    *)
+      local root
+      for root in "$app_root" "$launcher_root" "$rootfs_base"; do
+        local cand="${root}${container_path}"
+        if [ -e "$cand" ] || [ -L "$cand" ]; then
+          printf '%s\n' "$cand"
+          return 0
         fi
-        ;;
-      *)
-        stack+=("$part")
-        ;;
-    esac
-  done
-  if [ "${#stack[@]}" -eq 0 ]; then
-    printf '/\n'
-  else
-    local joined
-    joined="$(IFS='/'; printf '%s' "${stack[*]}")"
-    printf '/%s\n' "$joined"
-  fi
+      done
+      return 1
+      ;;
+  esac
 }
 
-# Resolves a container-absolute path inside the assembled image (app_root,
-# launcher_root, rootfs_base, or a Nix store path present in store_paths_file),
-# following symlinks cleanly up to 40 hops. Prints the real host file path.
+# Resolves a container-absolute path component-by-component inside the assembled
+# image roots (app_root, launcher_root, rootfs_base, and verified Nix store paths),
+# expanding both intermediate directory symlinks and final symlinks against the
+# container root rather than the build host filesystem.
 resolve_in_image() {
-  local current
-  current="$(normalize_abs_path "$1")"
-  local depth=0
+  local initial="$1"
+  case "$initial" in
+    /*) ;;
+    *) return 1 ;;
+  esac
 
-  while [ "$depth" -lt 40 ]; do
-    depth=$((depth + 1))
-    local host_path=""
+  local -a queue=()
+  local IFS='/'
+  local -a raw_parts=()
+  read -r -a raw_parts <<< "$initial"
+  local part
+  for part in "${raw_parts[@]}"; do
+    [ -n "$part" ] && queue+=("$part")
+  done
 
-    case "$current" in
-      /nix/store/*)
-        local store_root
-        store_root="$(printf '%s\n' "$current" | cut -d/ -f1-4)"
-        if ! grep -qxF -- "$store_root" "$store_paths_file"; then
-          return 1
-        fi
-        if [ -e "$current" ] || [ -L "$current" ]; then
-          host_path="$current"
-        else
-          return 1
-        fi
+  local -a resolved_parts=()
+  local hops=0
+
+  while [ "${#queue[@]}" -gt 0 ]; do
+    local comp="${queue[0]}"
+    if [ "${#queue[@]}" -gt 1 ]; then
+      queue=("${queue[@]:1}")
+    else
+      queue=()
+    fi
+
+    case "$comp" in
+      ""|".")
+        continue
         ;;
-      *)
-        if [ -e "${app_root}${current}" ] || [ -L "${app_root}${current}" ]; then
-          host_path="${app_root}${current}"
-        elif [ -e "${launcher_root}${current}" ] || [ -L "${launcher_root}${current}" ]; then
-          host_path="${launcher_root}${current}"
-        elif [ -e "${rootfs_base}${current}" ] || [ -L "${rootfs_base}${current}" ]; then
-          host_path="${rootfs_base}${current}"
-        else
-          return 1
+      "..")
+        if [ "${#resolved_parts[@]}" -gt 0 ]; then
+          unset 'resolved_parts[${#resolved_parts[@]}-1]'
+          resolved_parts=("${resolved_parts[@]}")
         fi
+        continue
         ;;
     esac
 
-    if [ -L "$host_path" ]; then
+    local -a next_parts=(${resolved_parts[@]+"${resolved_parts[@]}"} "$comp")
+    local next_path
+    next_path="/$(IFS='/'; printf '%s' "${next_parts[*]}")"
+
+    # /nix and /nix/store are synthesized container mount prefixes for shipped store paths.
+    if { [ "$next_path" = "/nix" ] || [ "$next_path" = "/nix/store" ]; } && [ "${#queue[@]}" -gt 0 ]; then
+      resolved_parts=("${next_parts[@]}")
+      continue
+    fi
+
+    local host_entry=""
+    if ! host_entry="$(lookup_in_roots "$next_path")"; then
+      return 1
+    fi
+
+    if [ -L "$host_entry" ]; then
+      hops=$((hops + 1))
+      if [ "$hops" -gt "$MAX_SYMLINK_HOPS" ]; then
+        return 1
+      fi
+
       local target
-      target="$(readlink "$host_path")"
+      target="$(readlink "$host_entry")"
+      local -a target_parts=()
+      IFS='/' read -r -a target_parts <<< "$target"
+      local -a filtered_target=()
+      local tp
+      for tp in "${target_parts[@]}"; do
+        [ -n "$tp" ] && filtered_target+=("$tp")
+      done
+
       case "$target" in
         /*)
-          current="$(normalize_abs_path "$target")"
-          ;;
-        *)
-          local parent
-          parent="$(dirname "$current")"
-          current="$(normalize_abs_path "${parent}/${target}")"
+          resolved_parts=()
           ;;
       esac
-    else
-      printf '%s\n' "$host_path"
-      return 0
+
+      if [ "${#filtered_target[@]}" -gt 0 ] && [ "${#queue[@]}" -gt 0 ]; then
+        queue=(${filtered_target[@]+"${filtered_target[@]}"} ${queue[@]+"${queue[@]}"})
+      elif [ "${#filtered_target[@]}" -gt 0 ]; then
+        queue=(${filtered_target[@]+"${filtered_target[@]}"})
+      fi
+      continue
     fi
+
+    # If more components remain, ensure this component is a directory in at least one root.
+    if [ "${#queue[@]}" -gt 0 ]; then
+      if [ ! -d "$host_entry" ]; then
+        return 1
+      fi
+    fi
+
+    resolved_parts=("${next_parts[@]}")
   done
 
-  return 1
+  if [ "${#resolved_parts[@]}" -eq 0 ]; then
+    return 1
+  fi
+
+  local final_path
+  final_path="/$(IFS='/'; printf '%s' "${resolved_parts[*]}")"
+  lookup_in_roots "$final_path"
 }
 
 check_elf_interpreter() {
@@ -132,6 +186,13 @@ check_elf_interpreter() {
 check_executable() {
   local label="$1"
   local exe_path="$2"
+  local depth="${3:-0}"
+
+  if [ "$depth" -gt "$MAX_INTERPRETER_DEPTH" ]; then
+    echo "ERROR: hako exec runnability check failed for ${label} (${exe_path})" >&2
+    echo "  Script interpreter recursion depth exceeded (max ${MAX_INTERPRETER_DEPTH})" >&2
+    return 1
+  fi
 
   local real_file=""
   if ! real_file="$(resolve_in_image "$exe_path")"; then
@@ -172,19 +233,15 @@ check_executable() {
         echo "  Empty #! script interpreter" >&2
         return 1
       fi
-      local interp_real=""
-      if ! interp_real="$(resolve_in_image "$interp")" || [ ! -f "$interp_real" ] || [ ! -x "$interp_real" ]; then
-        echo "ERROR: hako exec runnability check failed for ${label} (${exe_path})" >&2
-        echo "  Missing or non-executable script interpreter in image: ${interp}" >&2
-        return 1
-      fi
-      local interp_magic
-      interp_magic="$(od -An -tx1 -N4 "$interp_real" | tr -d ' \n')"
-      case "$interp_magic" in
-        7f454c46*)
-          check_elf_interpreter "${label} (${exe_path}) script interpreter (${interp})" "$interp_real"
+      case "$interp" in
+        /*) ;;
+        *)
+          echo "ERROR: hako exec runnability check failed for ${label} (${exe_path})" >&2
+          echo "  Script interpreter must be an absolute path: ${interp}" >&2
+          return 1
           ;;
       esac
+      check_executable "${label} (${exe_path}) script interpreter" "$interp" "$((depth + 1))"
       ;;
     *)
       echo "ERROR: hako exec runnability check failed for ${label} (${exe_path})" >&2
@@ -198,7 +255,7 @@ failures=0
 
 cmd_bin="$(jq -r 'if .command != null then .command[0] else empty end' "$manifest_path")"
 if [ -n "$cmd_bin" ]; then
-  if ! check_executable "command[0]" "$cmd_bin"; then
+  if ! check_executable "command[0]" "$cmd_bin" 0; then
     failures=$((failures + 1))
   fi
 fi
@@ -207,7 +264,7 @@ pre_count="$(jq -r '(.pre_start // []) | length' "$manifest_path")"
 idx=0
 while [ "$idx" -lt "$pre_count" ]; do
   pre_bin="$(jq -r --argjson i "$idx" '.pre_start[$i][0]' "$manifest_path")"
-  if ! check_executable "pre_start[${idx}][0]" "$pre_bin"; then
+  if ! check_executable "pre_start[${idx}][0]" "$pre_bin" 0; then
     failures=$((failures + 1))
   fi
   idx=$((idx + 1))

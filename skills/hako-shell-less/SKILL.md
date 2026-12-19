@@ -21,9 +21,10 @@ description: Guide for writing, reviewing, and packaging application code that r
    - Always use **absolute executable paths** (for example `/app/bin/convert` or `/app/bin/migrate`) because `hako` images do not rely on `PATH` lookup.
    - Consult [references/languages.md](references/languages.md) for language-specific shell-dependent APIs, silent failures (such as Python `os.system()`, Erlang `:os.cmd/1`, and C `system()`), current `mkImage` runtime support, and exact argv replacements.
 
-2. **Declare every external binary in `mkImage`'s `packages`.**
-   - Any external CLI program your application spawns at runtime (e.g., `ffmpeg`, `imagemagick`, `pdftoppm`, database migration tools) must be added to `mkImage { packages = [ ... ]; }` so its `bin/*` entries are linked into `<appRoot>/bin/<name>` and audited by the content check.
-   - If adding a package triggers `mkImage`'s content check (for example, because a Nix wrapper script references `bash`), trace it with `nix why-depends <input-store-path> <forbidden-store-path>` and check whether a library output, a bash-free alternative, or a custom derivation without shell wrappers exists. If not, report the blocker to the user.
+2. **Ship external binaries properly for your `mkImage` mode.**
+   - **For `exec` images (`app` / `packages`):** Declare any external CLI program your application spawns at runtime (e.g., `ffmpeg`, `imagemagick`, `pdftoppm`, database migration tools) in `mkImage { packages = [ ... ]; }` so its `bin/*` entries are linked into `<appRoot>/bin/<name>` and audited by the content check.
+   - **For BEAM images (`release = ...`):** `mkImage` rejects combining `release` with `packages`. Pass native shared libraries (for NIFs) via `extraLibs`, and include any required standalone CLI binaries inside your release tree (for example, copying them into `$out/bin/` or `priv/` in your Mix release Nix derivation) or its runtime closure so they ship with the release and are audited by the same shell-less content check.
+   - If adding a tool or dependency triggers `mkImage`'s content check (for example, because a Nix wrapper script references `bash`), trace it with `nix why-depends <input-store-path> <forbidden-store-path>` and check whether a library output, a bash-free alternative, or a custom derivation without shell wrappers exists. If not, report the blocker to the user.
 
 3. **Run package-manager and build scripts at build time, never at container startup.**
    - Never use `npm start`, `pnpm start`, `yarn start`, `bun run start`, `poetry run`, `uv run`, `./gradlew`, or `bin/<app>` shell wrappers as `command` or `pre_start` in `hako.json`.
